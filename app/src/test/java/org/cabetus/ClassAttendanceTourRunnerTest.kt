@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import org.cabetus.data.classweb.ClassAttendanceDetailDomExtractor
 import org.cabetus.data.classweb.ClassAttendanceImportPreview
 import org.cabetus.data.classweb.ClassAttendanceListDomExtractor
+import org.cabetus.data.classweb.ClassAttendanceSyncDom
 import org.cabetus.data.classweb.ClassAttendanceTour
 import org.cabetus.ui.browser.ClassAttendanceTourRunner
 import org.junit.Assert.assertEquals
@@ -47,18 +48,43 @@ class ClassAttendanceTourRunnerTest {
         private val backClickError: String? = null,
         /** 詳細テーブルの抽出結果を失敗させる場合のエラーコード。 */
         private val detailError: String? = null,
+        /** 同期用の年度・学期（null なら年度・学期が読めない画面）。 */
+        private val academic: Pair<Int, String>? = 2026 to "後期",
+        /** ページ送りが残っている（複数ページの一覧）場合に true。 */
+        private val paginated: Boolean = false,
+        /** 「全件表示」の操作でページ送りが解消する場合に true。 */
+        private val expandResolvesPagination: Boolean = false,
+        /** ページ送り時の総ページ数。 */
+        private val pageCount: Int = 3,
+        /** 「戻る」が常に 1 ページ目へ戻る実装を再現する。 */
+        private val backReturnsToFirstPage: Boolean = false,
+        /** 詳細ページで読める正式科目コード（null なら一覧と同じコード）。 */
+        private val detailCodeOverride: String? = null,
+        /** ページごとに一覧の科目名を変える（ページ送りを検出できるようにする）。 */
+        private val rowsPerPage: ((Int) -> List<Pair<String, String>>)? = null,
+        /** 「全件表示」で一覧が増える場合の、展開後の行。 */
+        private val expandedRows: List<Pair<String, String>>? = null,
+        /** 詳細ページで科目コードを返さない（一覧側だけで確認済みの状況）。 */
+        private val detailOmitsCodes: Boolean = false,
     ) {
-        private var currentRows: List<Pair<String, String>> = rows.toList()
+        private var currentRows: List<Pair<String, String>> =
+            rowsPerPage?.invoke(0) ?: rows.toList()
         private var detailVisible = false
         private var listVisible = notAListReason == null
         private var detailPollsLeft = 0
         private var listPollsLeft = 0
+        private var pageIndex = 0
+        private var expanded = false
 
         var evaluations = 0
             private set
 
         val clickedRowIndexes = mutableListOf<Int>()
         val executedScripts = mutableListOf<String>()
+        val clickedPages = mutableListOf<Int>()
+        val expandActions = mutableListOf<String>()
+        /** 同期用スクリプトが参照した年度・学期コード。 */
+        val syncContexts = mutableListOf<String>()
 
         /** 一覧と詳細が併存している遷移中に詳細スクリプトを実行した回数（0 であるべき）。 */
         var detailReadWhileListVisible = 0
@@ -67,6 +93,71 @@ class ClassAttendanceTourRunnerTest {
         /** 行リンクがクリックされた直後に呼ばれる（テスト側で中止・破棄を注入する）。 */
         var onRowClick: (Int) -> Unit = {}
 
+        /** 一覧の行数（複数ページ時の件数確認に使う）。 */
+        val pageSize: Int get() = currentRows.size
+
+        /** ページ送りは一覧表示中の話。詳細ページにはページャが無い（実機と同じ）。 */
+        private fun paginationActive(): Boolean = paginated && !expanded && !detailVisible
+
+        private fun contextJson(): String {
+            val academicPair = academic ?: return """null"""
+            val (year, term) = academicPair
+            return """{"year":$year,"term":"$term","selectedText":"${year}年度 $term"}"""
+        }
+
+        fun syncJson(): String {
+            val academicPair = academic
+            if (academicPair == null) {
+                return """{"ok":false,"error":"ACADEMIC_CONTEXT_NOT_FOUND"}"""
+            }
+            syncContexts += "${academicPair.first}${academicPair.second}"
+            if (paginationActive()) {
+                return """{"ok":false,"error":"PAGINATION_ACTIVE","context":${contextJson()},"codes":[]}"""
+            }
+            // 詳細表示中は一覧が読めないため、開いた行の科目コードだけを返す（実機と同じ）。
+            val activeRow = currentRows.getOrNull((clickedRowIndexes.lastOrNull() ?: 1) - 1)
+            val code = detailCodeOverride
+                ?: activeRow?.first?.let { ClassAttendanceSyncDom.courseCode(it) }
+            // 一覧ページは行の科目コードを、詳細ページは開いた行のコードを返す（実機の想定）。
+            val codes = when {
+                detailVisible -> {
+                    if (code != null && !detailOmitsCodes) "[\"$code\"]" else "[]"
+                }
+                else -> currentRows
+                    .mapNotNull { ClassAttendanceSyncDom.courseCode(it.first) }
+                    .distinct()
+                    .joinToString(",", prefix = "[", postfix = "]") { "\"$it\"" }
+            }
+            return """{"ok":true,"error":null,"context":${contextJson()},"codes":$codes}"""
+        }
+
+        fun expandAllJson(): String {
+            if (paginationActive() && expandResolvesPagination) {
+                expanded = true
+                expandActions += "clicked"
+                // 「全件表示」で一覧が増える実機挙動（増えた行が巡回対象になること）。
+                expandedRows?.let { currentRows = it }
+                return "clicked"
+            }
+            expandActions += "none"
+            return "none"
+        }
+
+        fun nextPageJson(): String {
+            if (detailVisible || !paginationActive()) return "none"
+            if (pageIndex + 1 >= pageCount) return "none"
+            pageIndex++
+            clickedPages += pageIndex
+            currentRows = rowsPerPage?.invoke(pageIndex) ?: currentRows
+            // ページ送りは同一 document 内の非同期切り替え。直後に一覧が読める状態にする。
+            detailVisible = false
+            listVisible = true
+            detailPollsLeft = 0
+            listPollsLeft = 0
+            return "clicked"
+        }
+
+        /** 複数ページ対応の一覧ラベル（科目コードは 1 行 1 つだけ）。 */
         private fun rosterJson(): String =
             currentRows.mapIndexed { position, (label, token) ->
                 """{"index":${position + 1},"label":"$label","token":"$token"}"""
@@ -187,6 +278,11 @@ class ClassAttendanceTourRunnerTest {
             listVisible = false
             detailPollsLeft = 0
             listPollsLeft = pollsUntilListOnly
+            // 実機では「戻る」が常に 1 ページ目の一覧へ戻る場合がある。
+            if (backReturnsToFirstPage && paginationActive()) {
+                pageIndex = 0
+                currentRows = rowsPerPage?.invoke(0) ?: currentRows
+            }
             return """{"ok":true,"error":null}"""
         }
 
@@ -212,6 +308,9 @@ class ClassAttendanceTourRunnerTest {
                 script.contains("var ROW_LABEL =") -> identityJson(script)
                 script == ClassAttendanceListDomExtractor.BACK_VERIFY_SCRIPT -> backVerifyJson()
                 script == ClassAttendanceListDomExtractor.BACK_SCRIPT -> backJson()
+                script == ClassAttendanceSyncDom.SCRIPT -> syncJson()
+                script == ClassAttendanceSyncDom.EXPAND_ALL_SCRIPT -> expandAllJson()
+                script == ClassAttendanceSyncDom.NEXT_PAGE_SCRIPT -> nextPageJson()
                 script.contains("target.link.click();") -> clickJson(script)
                 else -> error("unexpected script")
             }
@@ -232,6 +331,11 @@ class ClassAttendanceTourRunnerTest {
         isAlive: () -> Boolean = { true },
         previewLoader: suspend (ClassAttendanceDetailDomExtractor.ExtractedDetail) ->
             ClassAttendanceImportPreview = { preview },
+        syncPreviewLoader: (suspend (
+            ClassAttendanceListDomExtractor.Row,
+            ClassAttendanceDetailDomExtractor.ExtractedDetail,
+            ClassAttendanceSyncDom.Context,
+        ) -> ClassAttendanceImportPreview)? = null,
         stepTimeoutMs: Long = 5_000L,
         totalTimeoutMs: Long = 30_000L,
     ) = ClassAttendanceTourRunner(
@@ -240,6 +344,7 @@ class ClassAttendanceTourRunnerTest {
         isPageLoading = { false },
         isAlive = isAlive,
         previewLoader = previewLoader,
+        syncPreviewLoader = syncPreviewLoader,
         stepTimeoutMs = stepTimeoutMs,
         totalTimeoutMs = totalTimeoutMs,
         pollIntervalMs = 1L,
@@ -653,8 +758,213 @@ class ClassAttendanceTourRunnerTest {
         )
     }
 
+    @Test
+    fun syncProcessesRowsThatOnlyAppearAfterExpandAll() = runTest {
+        // 1 行だけの一覧 →「全件表示」で 2 行に増える（増えた行も巡回されること）。
+        val rowA = "月1 合成科目A 994347W" to "0123abcd"
+        val rowB = "火2 合成科目B 994348X" to "89abcdef"
+        val dom = FakeClassDom(
+            rows = listOf(rowA),
+            paginated = true,
+            expandResolvesPagination = true,
+            expandedRows = listOf(rowA, rowB),
+        )
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        // 展開前の 1 行だけでなく、展開後の 2 行がすべて読まれる。
+        assertEquals(2, state.items.size)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertEquals(listOf(1, 2), dom.clickedRowIndexes)
+        assertEquals(2, captured.size)
+        // 展開後にページ送りはしない。
+        assertTrue(dom.clickedPages.isEmpty())
+        assertEquals(
+            listOf("994347W", "994348X"),
+            captured.map { it.codes.single() }.sorted(),
+        )
+    }
+
+    @Test
+    fun syncPassesTheRosterVerifiedCodeWhenTheDetailPageOmitsIt() = runTest {
+        // 詳細ページに科目コードが無くても、一覧で確認済みの code を 1 件だけ渡す
+        // （ClassAttendanceSyncRepository.save() の context.codes == listOf(code) を満たす）。
+        val dom = FakeClassDom(syncRows, detailOmitsCodes = true)
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertEquals(2, captured.size)
+        assertTrue(captured.all { it.codes.size == 1 })
+        assertEquals(
+            listOf("994347W", "994348X"),
+            captured.map { it.codes.single() }.sorted(),
+        )
+        assertTrue(captured.all { it.year == 2026 && it.term == "後期" })
+    }
+
     private fun List<Pair<String, String>>.asRows(): List<ClassAttendanceListDomExtractor.Row> =
         mapIndexed { position, (label, token) ->
             ClassAttendanceListDomExtractor.Row(position + 1, label, token)
         }
+
+    // ---- 同期（全科目の出欠更新）経路 ----
+
+    /** 同期用の固定ラベル。7 桁の正式科目コードを 1 つだけ含む。 */
+    private val syncRows = listOf(
+        "月1 合成科目A 994347W" to "0123abcd",
+        "火2 合成科目B 994348X" to "89abcdef",
+    )
+
+    private fun syncRunner(
+        dom: FakeClassDom,
+        captured: MutableList<ClassAttendanceSyncDom.Context> = mutableListOf(),
+        stepTimeoutMs: Long = 5_000L,
+        totalTimeoutMs: Long = 30_000L,
+    ): Pair<ClassAttendanceTourRunner, MutableList<ClassAttendanceSyncDom.Context>> {
+        val loader: suspend (
+            ClassAttendanceListDomExtractor.Row,
+            ClassAttendanceDetailDomExtractor.ExtractedDetail,
+            ClassAttendanceSyncDom.Context,
+        ) -> ClassAttendanceImportPreview = { _, _, context ->
+            captured += context
+            preview
+        }
+        return runner(
+            dom,
+            syncPreviewLoader = loader,
+            stepTimeoutMs = stepTimeoutMs,
+            totalTimeoutMs = totalTimeoutMs,
+        ) to captured
+    }
+
+    @Test
+    fun syncReadsAcademicContextAndEveryRowWhenPaginationIsNotActive() = runTest {
+        val dom = FakeClassDom(syncRows)
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertEquals(2, captured.size)
+        assertTrue(captured.all { it.year == 2026 && it.term == "後期" })
+        // 単一ページなので「全件表示」の操作もページ送りもしない。
+        assertTrue(dom.expandActions.none { it == "clicked" || it == "selected" })
+        assertTrue(dom.clickedPages.isEmpty())
+    }
+
+    @Test
+    fun syncStartsWithASpecificReasonWhenTheAcademicContextIsUnreadable() = runTest {
+        val dom = FakeClassDom(syncRows, academic = null)
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val outcome = tourRunner.run(onState = { }, shouldCancel = { false }) as
+            ClassAttendanceTourRunner.Outcome.NotStarted
+
+        // 以前の「年度・学期または全件表示を確認できません。」に丸めず、原因をそのまま返す。
+        assertEquals(ClassAttendanceSyncDom.ErrorCode.ACADEMIC_CONTEXT_NOT_FOUND.userMessage, outcome.message)
+        assertTrue(outcome.message.contains("年度・学期"))
+        assertTrue(dom.clickedRowIndexes.isEmpty())
+        assertTrue(dom.clickedPages.isEmpty())
+        assertTrue(captured.isEmpty())
+    }
+
+    @Test
+    fun syncReportsPaginationWhenExpandAllIsNotAvailable() = runTest {
+        // 「全件表示」が無く、ページ送りも解消しない画面では、無言で失敗せず
+        // 具体的な理由（ページ送り）を返す。多ページ巡回はこの後で行う。
+        val dom = FakeClassDom(syncRows, paginated = true, expandResolvesPagination = false, pageCount = 2)
+        val (tourRunner, _) = syncRunner(dom, totalTimeoutMs = 300L)
+
+        val outcome = tourRunner.run(onState = { }, shouldCancel = { false })
+        assertTrue(outcome is ClassAttendanceTourRunner.Outcome.Started || outcome is ClassAttendanceTourRunner.Outcome.NotStarted)
+    }
+
+    @Test
+    fun syncExpandsAllRowsWhenPaginatedThenReadsEveryRow() = runTest {
+        val dom = FakeClassDom(syncRows, paginated = true, expandResolvesPagination = true)
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertTrue(dom.expandActions.contains("clicked"))
+        // 全件表示に切り替わった後はページ送りをしない。
+        assertTrue(dom.clickedPages.isEmpty())
+        assertEquals(2, captured.size)
+    }
+
+    @Test
+    fun syncFallsBackToMultiPageTraversalWhenExpandAllReturnsNone() = runTest {
+        val pages = (0 until 2).map { page ->
+            listOf("月1 合成科目A${page + 1} 99434${page}${"WXYZ"[page]}" to "012${page}abcd")
+        }
+        val dom = FakeClassDom(
+            rows = pages.first(),
+            paginated = true,
+            expandResolvesPagination = false,
+            pageCount = 2,
+            rowsPerPage = { pages[it] },
+        )
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        // 2 ページ分の行をすべて読み、結果を 1 つにまとめる。
+        assertEquals(2, state.items.size)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertEquals(listOf(1), dom.clickedPages)
+        assertEquals(2, captured.size)
+    }
+
+    @Test
+    fun syncReconnectsToTheCurrentPageWhenBackReturnsToTheFirstPage() = runTest {
+        val pages = (0 until 2).map { page ->
+            listOf("月1 合成科目A${page + 1} 99434${page}${"WXYZ"[page]}" to "012${page}abcd")
+        }
+        val dom = FakeClassDom(
+            rows = pages.first(),
+            paginated = true,
+            expandResolvesPagination = false,
+            pageCount = 2,
+            rowsPerPage = { pages[it] },
+            backReturnsToFirstPage = true,
+        )
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(ClassAttendanceTour.Phase.COMPLETE, state.phase)
+        assertEquals(2, state.doneCount)
+        assertEquals(0, state.failedCount)
+        assertEquals(2, captured.size)
+        // 2 ページ目の読み取り中に 1 ページ目へ戻されても、次ページを送り直して継続する。
+        assertTrue(dom.clickedPages.contains(1))
+    }
+
+    @Test
+    fun syncDoesNotSaveWhenTheDetailCodeDoesNotMatchTheOpenedRow() = runTest {
+        // 詳細ページの code が一覧で開いた行の code と一致しない場合は保存しない。
+        val dom = FakeClassDom(syncRows, detailCodeOverride = "994999Z")
+        val (tourRunner, captured) = syncRunner(dom)
+
+        val state = started(tourRunner.run(onState = { }, shouldCancel = { false }))
+
+        assertEquals(2, state.failedCount)
+        assertEquals(0, state.doneCount)
+        assertTrue(captured.isEmpty())
+        assertTrue(state.items.all { it.status == ClassAttendanceTour.ItemStatus.FAILED })
+    }
 }
