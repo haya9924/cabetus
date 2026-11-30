@@ -16,22 +16,28 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +47,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,32 +68,53 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import androidx.compose.runtime.rememberCoroutineScope
 import org.cabetus.domain.AttendanceGoalCalculator
 import org.cabetus.domain.AttendanceGoalMonitor
 import org.cabetus.domain.ClassScheduleNoticeOrganizer
-import org.cabetus.domain.goalLabel
+import org.cabetus.domain.ClassTimelineResolver
 import org.cabetus.domain.HighlightSlot
 import org.cabetus.domain.NextClassResolver
 import org.cabetus.domain.PeriodTimes
+import org.cabetus.domain.goalLabel
 import org.cabetus.ui.browser.BrowserIntents
 import org.cabetus.ui.browser.BrowserUrlPolicy
-import java.time.LocalDate
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private val DAY_LABELS = listOf("月", "火", "水", "木", "金", "土")
+
+private val TIMETABLE_ZONE: ZoneId = ZoneId.of("Asia/Tokyo")
+private val SAVED_AT_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d HH:mm")
+private val TODAY_LABEL_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d（E）")
 
 /** 時限欄の幅。 */
 private val PERIOD_COLUMN_WIDTH = 30.dp
 
-/** 凡例1行の高さ。 */
-private val LEGEND_HEIGHT = 28.dp
-
 /** 曜日ヘッダの高さ。 */
-private val HEADER_HEIGHT = 32.dp
+private val HEADER_HEIGHT = 26.dp
 
-/** 凡例とヘッダの合計高さ。残りを7行で等分する。 */
-private val LEGEND_AND_HEADER_HEIGHT = LEGEND_HEIGHT + HEADER_HEIGHT
+/** グリッドの上に確保するヘッダ分。残りを7行で等分する。 */
+private val HEADER_TOTAL_HEIGHT = HEADER_HEIGHT
+
+/** 今日の列に敷く淡い面。強調（今／次／注意）の枠線・バッジと重ねても邪魔にならない濃さ。 */
+private const val TODAY_COLUMN_ALPHA = 0.35f
+private const val TODAY_CELL_ALPHA = 0.30f
+
+/** 「いまのコマ」帯に出す値。グリッドから引いた 1 コマ分の表示用の要約。 */
+private data class CurrentSlotSummary(
+    val courseCode: String,
+    val name: String,
+    val period: Int,
+    val start: LocalTime?,
+    val end: LocalTime?,
+    val ongoing: Boolean,
+    val room: String?,
+    val isOnline: Boolean,
+    val remainingSeconds: Long?,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,7 +151,7 @@ fun TimetableScreen(
     }
 
     // 30秒ごとに現在時刻を更新し、時限境界をまたいでもハイライトが追従する
-    val jst = remember { java.time.ZoneId.of("Asia/Tokyo") }
+    val jst = remember { TIMETABLE_ZONE }
     val now by produceState(LocalDateTime.now(jst)) {
         while (true) {
             delay(30_000)
@@ -135,107 +163,200 @@ fun TimetableScreen(
     val highlight = remember(state.grid, now) {
         NextClassResolver.resolveSlot(state.grid.keys, now)
     }
-
-    Scaffold(topBar = {
-        TopAppBar(
-            title = {
-                Column {
-                    Text("時間割")
-                    if (timetableEmpty) {
-                        val message = when {
-                            timetableImport.running -> "CLASSから時間割を取り込み中…"
-                            else -> null
-                        }
-                        message?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-                    }
-                    if (backgroundStatus.message.isNotBlank()) {
-                        Text(backgroundStatus.message, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
-                    }
-                    syncError?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
-                    lastFetch?.let { time -> Text("科目の最終保存：" + java.time.format.DateTimeFormatter.ofPattern("M/d HH:mm")
-                        .withZone(java.time.ZoneId.of("Asia/Tokyo")).format(java.time.Instant.ofEpochMilli(time)),
-                        style = MaterialTheme.typography.labelSmall) }
+    val currentSlot = remember(highlight, state.grid, now) {
+        highlight?.let { slot ->
+            val cell = state.grid[slot.dayOfWeek to slot.period]?.firstOrNull() ?: return@let null
+            val times = PeriodTimes.of(slot.period)
+            CurrentSlotSummary(
+                courseCode = cell.courseCode,
+                name = cell.name,
+                period = slot.period,
+                start = times?.start,
+                end = times?.end,
+                ongoing = slot.isOngoing,
+                room = cell.room,
+                isOnline = cell.isOnline,
+                remainingSeconds = if (slot.isOngoing && times != null) {
+                    ClassTimelineResolver.remainingSeconds(times.end, now.toLocalTime())
+                } else {
+                    null
+                },
+            )
+        }
+    }
+    // 同じ日の次のコマ（帯の補足に使う）。
+    val nextSlotName = remember(currentSlot, state.grid, now) {
+        currentSlot?.let { current ->
+            ((current.period + 1)..7).firstNotNullOfOrNull { period ->
+                state.grid[now.dayOfWeek.value to period]?.firstOrNull()?.let { cell ->
+                    cell.name to PeriodTimes.of(period)?.start
                 }
-            },
-            actions = {
-                if (!syncing && mappingChoices.isNotEmpty()) TextButton(onClick = { showMappings = true }) { Text("科目対応") }
-                val refreshTimetable = timetableEmpty && !syncing
-                IconButton(
-                    enabled = !timetableImport.running,
-                    onClick = {
-                        syncError = null
-                        if (refreshTimetable) {
-                            if (!viewModel.retryTimetableImport()) syncError = "CLASSの確認が終わってから再試行してください"
-                        } else if (syncing) viewModel.cancelAttendanceSync() else scope.launch {
+            }
+        }
+    }
+
+    // 取り込み・同期・エラーが動いている/失敗しているときだけ副題をその状況に譲る。
+    val statusLine = when {
+        timetableImport.running -> "CLASSから時間割を取り込み中…"
+        syncing -> "出欠を更新中…"
+        syncError != null -> syncError.orEmpty()
+        backgroundStatus.message.isNotBlank() -> backgroundStatus.message
+        else -> TODAY_LABEL_FORMAT.format(now) + (highlight?.let { h ->
+            " · ${h.period}限 ${if (h.isOngoing) "実施中" else "次"}"
+        } ?: "")
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.surface,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text("時間割")
+                        Text(
+                            statusLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (syncError != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                actions = {
+                    if (!syncing && mappingChoices.isNotEmpty()) {
+                        TextButton(onClick = { showMappings = true }) { Text("科目対応") }
+                    }
+                    val refreshTimetable = timetableEmpty && !syncing
+                    IconButton(
+                        enabled = !timetableImport.running,
+                        onClick = {
+                            syncError = null
+                            if (refreshTimetable) {
+                                if (!viewModel.retryTimetableImport()) syncError = "CLASSの確認が終わってから再試行してください"
+                            } else if (syncing) viewModel.cancelAttendanceSync() else scope.launch {
+                                try { viewModel.startAttendanceSync() }
+                                catch (_: IllegalArgumentException) { syncError = "設定で年度を保存してください" }
+                                catch (e: IllegalStateException) { syncError = e.message }
+                            }
+                        },
+                    ) {
+                        val label = when {
+                            refreshTimetable -> "時間割を取得"
+                            syncing -> "出欠更新を中止"
+                            else -> "出欠の更新"
+                        }
+                        Icon(Icons.Filled.Refresh, contentDescription = label)
+                    }
+                    if (!syncing && backgroundStatus.authRequired) {
+                        TextButton(onClick = { openBrowser(BrowserUrlPolicy.CLASS_URL) }) { Text("ログイン") }
+                    }
+                    IconButton(onClick = { openBrowser(BrowserUrlPolicy.CLASS_URL) }) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "CLASSを開く")
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            currentSlot?.let { slot ->
+                CurrentSlotStrip(
+                    slot = slot,
+                    nextName = nextSlotName?.first,
+                    nextStart = nextSlotName?.second,
+                    onOpen = { selectedCode = slot.courseCode },
+                )
+            }
+
+            TimetableLegend(mode = state.colorMode)
+
+            // グリッドは残り高さをすべて使う。
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                // 画面幅から時限欄を引いた残りを6曜日で等分する。スクロールなしで全体を収める。
+                val dayWidth = (maxWidth - PERIOD_COLUMN_WIDTH) / 6
+                // ヘッダを引いた残りを7時限で等分する。
+                val rowHeight = ((maxHeight - HEADER_TOTAL_HEIGHT) / 7).coerceAtLeast(0.dp)
+                Column(Modifier.fillMaxSize()) {
+                    TimetableHeader(today = today, dayWidth = dayWidth)
+                    for (period in 1..7) {
+                        TimetableRow(
+                            period = period,
+                            dayWidth = dayWidth,
+                            rowHeight = rowHeight,
+                            today = today,
+                            state = state,
+                            goals = goals,
+                            highlight = highlight,
+                            onSelect = { code -> selectedCode = code },
+                        )
+                    }
+                }
+            }
+
+            BottomAuxRow(
+                lastFetch = lastFetch,
+                empty = timetableEmpty,
+                running = syncing,
+                onAction = {
+                    syncError = null
+                    if (timetableEmpty && !syncing) {
+                        if (!viewModel.retryTimetableImport()) {
+                            syncError = "CLASSの確認が終わってから再試行してください"
+                        }
+                    } else if (!syncing) {
+                        scope.launch {
                             try { viewModel.startAttendanceSync() }
                             catch (_: IllegalArgumentException) { syncError = "設定で年度を保存してください" }
                             catch (e: IllegalStateException) { syncError = e.message }
                         }
-                    },
-                ) {
-                    val label = when {
-                        refreshTimetable -> "時間割を取得"
-                        syncing -> "出欠更新を中止"
-                        else -> "出欠の更新"
                     }
-                    Icon(Icons.Filled.Refresh, contentDescription = label)
-                }
-                if (!syncing && backgroundStatus.authRequired) {
-                    TextButton(onClick = { openBrowser(BrowserUrlPolicy.CLASS_URL) }) { Text("ログイン") }
-                }
-                IconButton(onClick = { openBrowser(BrowserUrlPolicy.CLASS_URL) }) {
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "CLASSを開く")
-                }
-            },
-        )
-    }) { padding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
-            // 画面幅から時限欄を引いた残りを6曜日で等分する。スクロールなしで全体を収める。
-            val dayWidth = (maxWidth - PERIOD_COLUMN_WIDTH) / 6
-            // 凡例・ヘッダを引いた残りを7時限で等分する。
-            val rowHeight = (maxHeight - LEGEND_AND_HEADER_HEIGHT) / 7
-            Column(Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(LEGEND_HEIGHT)
-                        .padding(horizontal = 8.dp),
-                ) {
-                    TimetableLegend(state.colorMode)
-                }
-                TimetableHeader(today = today, dayWidth = dayWidth)
-                for (period in 1..7) {
-                    TimetableRow(
-                        period = period,
-                        dayWidth = dayWidth,
-                        rowHeight = rowHeight,
-                        today = today,
-                        state = state,
-                        goals = goals,
-                        highlight = highlight,
-                        onSelect = { code -> selectedCode = code },
-                    )
-                }
+                },
+            )
+        }
+
+        if (timetableEmpty && timetableImport.failed && !timetableImport.running) {
+            val message = if (timetableImport.authRequired) {
+                "CLASSにログインしてから学生時間割表を開いてください。"
+            } else {
+                timetableImport.message.ifBlank { "時間割を取り込めませんでした。" }
             }
-            if (timetableEmpty && timetableImport.failed && !timetableImport.running) {
-                val message = if (timetableImport.authRequired) {
-                    "CLASSにログインしてから学生時間割表を開いてください。"
-                } else {
-                    timetableImport.message.ifBlank { "時間割を取り込めませんでした。" }
-                }
-                androidx.compose.material3.Card(Modifier.align(Alignment.Center).padding(24.dp)) {
-                    Column(Modifier.padding(16.dp)) {
+            Box(
+                Modifier.fillMaxSize().padding(padding).padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                ) {
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(message, style = MaterialTheme.typography.bodyMedium)
                         TextButton(onClick = { openBrowser(BrowserUrlPolicy.CLASS_URL) }) {
                             Text(if (timetableImport.authRequired) "CLASSにログイン" else "CLASSで時間割を開く")
                         }
                         Text(
                             "CLASSの「学生時間割表」を開き、取り込みプレビューから保存できます。",
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.labelSmall,
                         )
                     }
                 }
@@ -316,6 +437,7 @@ fun TimetableScreen(
                     setStatus = viewModel::setAttendanceStatus,
                     onChanged = { detailReload++ },
                     confirmationRevision = mobileConfirmations,
+                    onOpenClass = { openBrowser(BrowserUrlPolicy.CLASS_URL) },
                     goalSettings = {
                         if (state.academicYear > 0) {
                             AttendanceGoalEditor(
@@ -355,28 +477,150 @@ fun TimetableScreen(
     }
 }
 
-/** 凡例（今日・欠席が少ない授業）。コンパクトに1行で收める。 */
+/**
+ * 「いまのコマ」を 2 段に圧縮した帯。押すと [CourseDetailSheet] を開く。
+ *
+ * 1 段目: 状態ピル・時限と時刻・科目名・残り時間。
+ * 2 段目: 教室・次のコマ。グリッドの高さを最大限残すため、これ以上は展開しない。
+ */
+@Composable
+private fun CurrentSlotStrip(
+    slot: CurrentSlotSummary,
+    nextName: String?,
+    nextStart: LocalTime?,
+    onOpen: () -> Unit,
+) {
+    val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+    val secondary = onContainer.copy(alpha = 0.8f)
+    val timeLabel = buildString {
+        append("${slot.period}限")
+        slot.start?.let { append(" ${clock(it)}") }
+        slot.end?.let { append("〜${clock(it)}") }
+    }
+    val trailing = when {
+        slot.remainingSeconds != null ->
+            "あと" + ClassTimelineResolver.formatDuration(slot.remainingSeconds)
+        slot.start != null -> "${clock(slot.start)}〜"
+        else -> ""
+    }
+    val subline = buildString {
+        when {
+            slot.isOnline -> append("オンライン")
+            !slot.room.isNullOrBlank() -> append(slot.room)
+            else -> append("教室未設定")
+        }
+        nextName?.let {
+            append("　·　次 ${it}")
+            nextStart?.let { start -> append(" ${clock(start)}") }
+        }
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClickLabel = "授業の詳細を開く", onClick = onOpen),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = onContainer,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    color = if (slot.ongoing) MaterialTheme.colorScheme.primary else onContainer.copy(alpha = 0.14f),
+                    contentColor = if (slot.ongoing) MaterialTheme.colorScheme.onPrimary else onContainer,
+                    shape = CircleShape,
+                ) {
+                    Text(
+                        if (slot.ongoing) "実施中" else "次",
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Text(
+                    timeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = secondary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    slot.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = onContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (trailing.isNotEmpty()) {
+                    Text(
+                        trailing,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = secondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Text(
+                subline,
+                style = MaterialTheme.typography.labelSmall,
+                color = onContainer.copy(alpha = 0.78f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 凡例。実施中・次のコマ・欠席注意・今日を 1 行にまとめる。 */
 @Composable
 private fun TimetableLegend(mode: org.cabetus.data.settings.TimetableColorMode) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         LegendItem(
-            color = MaterialTheme.colorScheme.primaryContainer,
+            color = MaterialTheme.colorScheme.primary,
+            borderColor = Color.Transparent,
+            label = "実施中",
+        )
+        LegendItem(
+            color = Color.Transparent,
             borderColor = MaterialTheme.colorScheme.primary,
-            label = "今日",
+            label = "次のコマ",
         )
         LegendItem(
             color = MaterialTheme.colorScheme.errorContainer,
+            borderColor = MaterialTheme.colorScheme.error,
+            label = "欠席注意",
+        )
+        LegendItem(
+            color = MaterialTheme.colorScheme.secondaryContainer,
             borderColor = Color.Transparent,
-            label = "欠席あと2回以下",
+            label = "今日",
         )
         Text(
-            if (mode == org.cabetus.data.settings.TimetableColorMode.ATTENDANCE_RATE) "緑＝記録分の率" else "手動配色",
+            if (mode == org.cabetus.data.settings.TimetableColorMode.ATTENDANCE_RATE) "自動配色" else "手動配色",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+            textAlign = TextAlign.End,
         )
     }
 }
@@ -385,20 +629,21 @@ private fun TimetableLegend(mode: org.cabetus.data.settings.TimetableColorMode) 
 private fun LegendItem(color: Color, borderColor: Color, label: String) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(10.dp)
-                .clip(RoundedCornerShape(3.dp))
+                .size(8.dp)
+                .clip(RoundedCornerShape(2.dp))
                 .background(color)
-                .border(1.dp, borderColor, RoundedCornerShape(3.dp)),
+                .border(1.dp, borderColor, RoundedCornerShape(2.dp)),
         )
         Text(
             label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -419,21 +664,36 @@ private fun TimetableHeader(today: Int, dayWidth: Dp) {
                 modifier = Modifier
                     .width(dayWidth)
                     .fillMaxHeight()
-                    .padding(horizontal = 1.dp, vertical = 2.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (isToday) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    .padding(vertical = 2.dp),
+                    .padding(horizontal = 1.dp, vertical = 1.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        if (isToday) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = TODAY_COLUMN_ALPHA * 0.5f)
+                        },
+                    )
+                    .padding(vertical = 1.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isToday) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isToday) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -480,6 +740,7 @@ private fun TimetableRow(
 
 @Composable
 private fun PeriodLabel(period: Int, rowHeight: Dp) {
+    val showTimes = rowHeight >= 34.dp
     Column(
         modifier = Modifier
             .width(PERIOD_COLUMN_WIDTH)
@@ -490,28 +751,39 @@ private fun PeriodLabel(period: Int, rowHeight: Dp) {
     ) {
         Text(
             text = "$period",
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
-        PeriodTimes.of(period)?.let { time ->
-            Text(
-                text = "%02d:%02d".format(time.start.hour, time.start.minute),
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-            Text(
-                text = "%02d:%02d".format(time.end.hour, time.end.minute),
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
+        if (showTimes) {
+            PeriodTimes.of(period)?.let { time ->
+                Text(
+                    text = clock(time.start),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = clock(time.end),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }
 
+/**
+ * 1 コマのセル。
+ *
+ * 塗りは [timetableCellColors]（出席率の自動配色／科目ごとの手動配色）にそのまま従い、
+ * 強調は「今」「次」「!」の枠線とバッジだけで付ける（色の塗りを上書きしない）。
+ * 今日の列は下地に淡い secondaryContainer を重ねる。
+ */
 @Composable
 private fun TimetableCell(
     cells: List<TimetableCellUi>,
@@ -529,10 +801,22 @@ private fun TimetableCell(
     val (container, content) = timetableCellColors(scheme, colorMode, cells.firstOrNull(), risky)
     val borderColor = when {
         isOngoing -> scheme.primary
-        isNext -> scheme.secondary
+        isNext -> scheme.primary
+        risky -> scheme.error
         else -> Color.Transparent
     }
+    val borderWidth = when {
+        isOngoing -> 2.dp
+        isNext || risky -> 1.dp
+        else -> 0.dp
+    }
     val shape = RoundedCornerShape(8.dp)
+    val badge = when {
+        isOngoing -> "今"
+        isNext -> "次"
+        risky -> "!"
+        else -> null
+    }
 
     Box(
         modifier = Modifier
@@ -540,118 +824,145 @@ private fun TimetableCell(
             .height(rowHeight)
             .padding(1.dp)
             .clip(shape)
-            .background(container)
+            .background(
+                if (isToday && cells.isEmpty()) {
+                    scheme.secondaryContainer.copy(alpha = TODAY_CELL_ALPHA)
+                } else {
+                    container
+                },
+            )
             .then(
-                if (isOngoing || isNext) Modifier.border(1.5.dp, borderColor, shape) else Modifier,
+                if (borderWidth > 0.dp) Modifier.border(borderWidth, borderColor, shape) else Modifier,
             )
             .clickable(enabled = cells.isNotEmpty()) {
                 cells.firstOrNull()?.let { onSelect(it.courseCode) }
             }
             .padding(horizontal = 3.dp, vertical = 2.dp),
     ) {
+        if (cells.isEmpty()) return@Box
+        val first = cells.first()
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
-            if (cells.isEmpty()) return@Column
-            val first = cells.first()
-            // 現在/次の短ラベルは通常フローの先頭行として空間を確保する。
-            HighlightChip(isOngoing = isOngoing, isNext = isNext, content = content)
-            // 入りきる行数は内側の BoxWithConstraints で判定する。
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val available = maxHeight
-                val nameLine = 12.dp
-                val metaLine = 10.dp
-                val room = if (first.isOnline) "オンライン" else first.room.orEmpty()
-                val remaining = remainingAbsences(first, goals)
-                val metaCount = (if (room.isNotBlank()) 1 else 0) +
-                    (if (remaining != null) 1 else 0) +
-                    (if (cells.size > 1) 1 else 0)
-                val nameMaxLines = ((available - metaLine * metaCount) / nameLine)
-                    .toInt()
-                    .coerceIn(1, 4)
-                var used = nameLine * nameMaxLines
-                Column {
+            // バッジ行。文字サイズ拡大時もここだけは固定で確保する。
+            if (badge != null) {
+                Surface(
+                    color = when {
+                        risky && !isOngoing && !isNext -> scheme.errorContainer
+                        else -> scheme.primary
+                    },
+                    contentColor = when {
+                        risky && !isOngoing && !isNext -> scheme.onErrorContainer
+                        else -> scheme.onPrimary
+                    },
+                    shape = RoundedCornerShape(3.dp),
+                ) {
+                    Text(
+                        badge,
+                        modifier = Modifier.padding(horizontal = 3.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Text(
+                text = first.name,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 10.sp,
+                    lineHeight = 11.sp,
+                ),
+                fontWeight = FontWeight.SemiBold,
+                color = if (risky) scheme.onErrorContainer else content,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = buildString {
+                when {
+                    first.isOnline -> append("オンライン")
+                    !first.room.isNullOrBlank() -> append(first.room)
+                    else -> Unit
+                }
+                remainingAbsences(first, goals)?.let { remaining ->
+                    if (isNotEmpty()) append(" · ")
+                    append(if (remaining < 0) "欠席不可" else "あと${remaining}回")
+                }
+                if (isNotEmpty() && cells.size > 1) append(" · ")
+                if (cells.size > 1) append("ほか${cells.size - 1}")
+            }
+            if (meta.isNotEmpty()) {
                 Text(
-                    text = first.name,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontSize = 11.sp,
-                        lineHeight = 12.sp,
-                    ),
-                    fontWeight = FontWeight.SemiBold,
-                    color = content,
-                    maxLines = nameMaxLines,
+                    meta,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
+                    color = if (risky) scheme.onErrorContainer.copy(alpha = 0.85f) else content.copy(alpha = 0.8f),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (room.isNotBlank() && available >= used + metaLine) {
-                    Text(
-                        room,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 9.sp,
-                            lineHeight = 10.sp,
-                        ),
-                        color = content,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    used += metaLine
-                }
-                if (remaining != null && available >= used + metaLine) {
-                    Text(
-                        if (remaining < 0) "不可" else "欠席あと${remaining}回",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 9.sp,
-                            lineHeight = 10.sp,
-                        ),
-                        color = if (risky) scheme.onErrorContainer else scheme.error,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    used += metaLine
-                }
-                if (cells.size > 1 && available >= used + metaLine) {
-                    Text(
-                        "ほか${cells.size - 1}科目",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 9.sp,
-                            lineHeight = 10.sp,
-                        ),
-                        color = content,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
     }
 }
-}
 
-/** 現在/次のコマに付ける小さな点と短ラベル。 */
+/** 一番下の補助行。最終保存と取り込み／更新の導線だけを置く。 */
 @Composable
-private fun HighlightChip(isOngoing: Boolean, isNext: Boolean, content: Color) {
-    if (!isOngoing && !isNext) return
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier.height(11.dp),
+private fun BottomAuxRow(
+    lastFetch: Long?,
+    empty: Boolean,
+    running: Boolean,
+    onAction: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
-        Box(
-            modifier = Modifier
-                .size(5.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(content),
-        )
-        Text(
-            text = if (isOngoing) "今" else "次",
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
-            fontWeight = FontWeight.Bold,
-            color = content,
-            maxLines = 1,
-        )
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                Icons.Filled.Schedule,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                when {
+                    empty -> "時間割が未取り込みです"
+                    lastFetch != null -> "最終保存 " + SAVED_AT_FORMAT.format(
+                        Instant.ofEpochMilli(lastFetch).atZone(TIMETABLE_ZONE),
+                    )
+                    else -> "出欠は未取得です"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = onAction,
+                enabled = !running,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier.widthIn(min = 56.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    if (empty) "取り込み" else "更新",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 
+/** 残り欠席可能回数（注意対象のみ。3 回以上余裕がある科目は出さない）。 */
 private fun remainingAbsences(
     slot: TimetableCellUi,
     goals: Map<String, AttendanceGoalMonitor.Evaluation>,
@@ -666,3 +977,6 @@ private fun cellIsRisky(
     slot: TimetableCellUi,
     goals: Map<String, AttendanceGoalMonitor.Evaluation>,
 ): Boolean = remainingAbsences(slot, goals) != null
+
+/** "HH:mm"。時限時刻の表示を 1 か所にまとめる。 */
+private fun clock(time: LocalTime): String = "%02d:%02d".format(time.hour, time.minute)
