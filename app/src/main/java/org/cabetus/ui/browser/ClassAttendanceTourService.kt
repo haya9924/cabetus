@@ -35,6 +35,11 @@ class ClassAttendanceTourService : Service() {
     private var view: WebView? = null
     private var alive = false
     private var loading = false
+    /** [loading] が true になった時刻。onPageFinished が来ない場合の判定に使う。 */
+    private var loadingSinceElapsed = 0L
+    /** 同じ段階の診断ログを繰り返さないための、直近ログの内容と時刻。 */
+    private var lastMobileStageLog: String? = null
+    private var lastMobileStageLogAt = 0L
     private var generation = 0L
     private var failure: String? = null
     private var saved = 0
@@ -48,8 +53,12 @@ class ClassAttendanceTourService : Service() {
     private var authUpdateNotified = false
     private var mobile = false
     private var mobileResult: MobileAttendanceRepository.CaptureResult? = null
-    /** 現在の document でモバイル出席メニューを押した世代。同じ document で二度押さない。 */
+    /** 現在の document でモバイル出席メニューを押した世代と時刻。同じ document で二度押さない。 */
     private var mobileEntryGeneration = -1L
+    private var mobileEntryAtElapsed = 0L
+    /** メニュー開閉を押した世代と時刻（リンクが現れるまで再クリックしない）。 */
+    private var mobileToggleGeneration = -1L
+    private var mobileToggleAtElapsed = 0L
     /** 同じ document で NO_COURSES（授業なし）を最初に観測した時刻。未観測なら null。 */
     private var mobileNoCoursesSince: Long? = null
     /** [mobileNoCoursesSince] を観測した document 世代。document が変われば計測をやり直す。 */
@@ -131,6 +140,12 @@ class ClassAttendanceTourService : Service() {
         mobileFailureMessage = null
         mobileCaptureFailureMessage = null
         mobileEntryGeneration = -1L
+        mobileEntryAtElapsed = 0L
+        mobileToggleGeneration = -1L
+        mobileToggleAtElapsed = 0L
+        lastMobileStageLog = null
+        lastMobileStageLogAt = 0L
+        loadingSinceElapsed = 0L
         mobileNoCoursesSince = null
         mobileNoCoursesConfirmed = false
         mobileNoCoursesGeneration = -1L
@@ -416,6 +431,7 @@ class ClassAttendanceTourService : Service() {
             }
             override fun onPageStarted(v: WebView, url: String?, icon: android.graphics.Bitmap?) {
                 generation++; loading = true
+                loadingSinceElapsed = android.os.SystemClock.elapsedRealtime()
                 awaitingAuth = ClassAttendanceEntryPolicy.classify(url) == ClassAttendanceEntryPolicy.Page.SSO
                 if (awaitingAuth) sawSsoThisRun = true
                 if (ClassAttendanceEntryPolicy.classify(url) == ClassAttendanceEntryPolicy.Page.BLOCKED) fail("許可されていない画面への移動を停止しました。")
@@ -423,6 +439,7 @@ class ClassAttendanceTourService : Service() {
             override fun onPageFinished(v: WebView, url: String?) {
                 if (timetable && (v !== view || v.url != url)) return
                 loading = false
+                loadingSinceElapsed = 0L
                 if (ClassAttendanceEntryPolicy.classify(v.url) == ClassAttendanceEntryPolicy.Page.CLASS) ClassMenuPanelFix.applyIfNeeded(v, url)
                 SecureWebViewConfig.flushCookies()
             }
@@ -444,7 +461,32 @@ class ClassAttendanceTourService : Service() {
             check(android.os.SystemClock.elapsedRealtime() < entryDeadline) { "CLASS entry timeout" }
             currentCoroutineContext().ensureActive()
             delay(500)
-            if (loading) continue
+            // 遅い外部リソースで onPageFinished が来ない場合でも、DOM が読めるなら進む。
+            // readState を見るのは mobile / schedule / 通常巡回（時間割は従来どおり待つ）。
+            val loadingFor = if (loading && loadingSinceElapsed > 0L) {
+                android.os.SystemClock.elapsedRealtime() - loadingSinceElapsed
+            } else {
+                0L
+            }
+            val gate = MobileAttendanceReadFlow.loadingGate(
+                loading = loading,
+                loadingForMs = loadingFor,
+                readyState = if (loading && loadingFor >= MobileAttendanceReadFlow.LOADING_STALL_MS) {
+                    evaluate("document.readyState")
+                } else {
+                    null
+                },
+                allowStallBypass = !timetable,
+            )
+            when (gate) {
+                MobileAttendanceReadFlow.LoadingGate.WAIT -> continue
+                MobileAttendanceReadFlow.LoadingGate.COMPLETE -> {
+                    loading = false
+                    loadingSinceElapsed = 0L
+                    ClassMenuPanelFix.applyIfNeeded(browser, browser.url)
+                }
+                MobileAttendanceReadFlow.LoadingGate.BYPASS -> Unit
+            }
             val url = browser.url.orEmpty()
             when (ClassAttendanceEntryPolicy.classify(url)) {
                 ClassAttendanceEntryPolicy.Page.SSO -> {
@@ -563,12 +605,17 @@ class ClassAttendanceTourService : Service() {
     /**
      * モバイル出席確認モードの 1 ステップ。true を返したらこのモードは完了。
      *
-     * - 検証済みのモバイル出席登録ページで読み取れたら完了。
-     * - `NO_COURSES` が同一 document で [MOBILE_SETTLE_MS] 以上続いたら「受付対象なし」の確定。
-     * - `VERIFY` は通るのに capture が失敗し続けたら、[MOBILE_SETTLE_MS] 経過時点で
-     *   抽出器の理由（例: 対象日付を確認できない）を付けて失敗させる。60 秒のタイムアウトまで
-     *   回し続けない。
-     * - それ以外は入口メニューを 1 document につき 1 回だけ押して待つ（連打しない）。
+     * 実機では **入口メニューと出席登録ページが同じ `Pky50102.xhtml`** なので、
+     * `onMobilePage` を「もう出席ページだ」の根拠にしない。検証（VERIFY）が通らない間は
+     * 入口リンクを押す段階を先に進める（以前はここで 4 秒待って失敗し、リンクを
+     * 一度も押せずに 60 秒タイムアウトしていた）。
+     *
+     * - 検証済みの出席登録ページ: 読み取る。
+     * - `INVALID_RESULT` / `SCRIPT_FAILED`: 出席ページ上なら理由付きで確定、それ以外は待つ。
+     * - `enter` / `opened`: 遷移を待つ（同じ document で再クリックしない）。
+     * - `opening`: メニューを開いた。リンクが現れるのを待つ。
+     * - `NO_COURSES` が同一 document で [MOBILE_SETTLE_MS] 以上: 「受付対象なし」で確定。
+     * - それ以外で出席ページ上なら、[MOBILE_SETTLE_MS] 経過時点で理由付きに確定する。
      */
     private suspend fun mobileEntryStep(url: String): Boolean {
         val doc = generation
@@ -576,41 +623,75 @@ class ClassAttendanceTourService : Service() {
         val verification = ClassMobileAttendanceDomExtractor.parseVerificationResult(
             evaluate(ClassMobileAttendanceDomExtractor.VERIFY_SCRIPT),
         )
+        val verified = verification == null
 
-        if (verification == null) {
-            // 検証は通った = 検証済みのモバイル出席登録ページ。読み取る。
-            mobileNoCoursesSince = null
-            mobileNoCoursesGeneration = -1L
-            if (captureMobile()) return true
-            // JSF が日付・行を描画し終えるのを待つ。モバイル出席ページに既に居るので
-            // 入口リンクは押し直さない（CLASS の同時操作検出を誘発する）。
-            return settleOrFailOnMobilePage(doc, onMobilePage) {
-                mobileCaptureFailureMessage
-                    ?: "出席登録の内容を確認できませんでした。CLASS で出席状況を確認してください。"
-            }
-        }
-
-        // パース不能（INVALID_RESULT / SCRIPT_FAILED）は待っても直らないことが多い。
-        // 検証済みモバイル出席ページ上で [MOBILE_SETTLE_MS] 続いたら理由付きで確定する。
-        if (verification == ClassMobileAttendanceDomExtractor.ErrorCode.INVALID_RESULT ||
-            verification == ClassMobileAttendanceDomExtractor.ErrorCode.SCRIPT_FAILED
+        // 検証が通っていない間は入口リンクを先に進める（同じ Pky50102.xhtml を共有するため）。
+        val entry = if (verified || mobileEntryGeneration == doc) {
+            MobileAttendanceReadFlow.Entry.UNKNOWN
+        } else if (mobileToggleGeneration == doc &&
+            android.os.SystemClock.elapsedRealtime() - mobileToggleAtElapsed <
+            MobileAttendanceReadFlow.TOGGLE_RETRY_MS
         ) {
-            mobileNoCoursesSince = null
-            mobileNoCoursesGeneration = -1L
-            return settleOrFailOnMobilePage(doc, onMobilePage) { verification.userMessage }
+            MobileAttendanceReadFlow.Entry.OPENING
+        } else {
+            MobileAttendanceReadFlow.Entry.fromValue(
+                evaluate(ClassMobileAttendanceEntryDom.SCRIPT),
+            )
         }
+        logMobileStage(url, onMobilePage, verification, entry.takeIf { !verified })
 
-        // 有効な検証結果が返ったので、未確定タイマーは解除する。
-        mobileNotReadySince = null
-        mobileNotReadyGeneration = -1L
+        val now = android.os.SystemClock.elapsedRealtime()
+        val inEntryGrace = !verified && mobileEntryGeneration == doc &&
+            (now - mobileEntryAtElapsed < MOBILE_ENTRY_GRACE_MS)
+        val noCoursesSince = settledSince(mobileNoCoursesSince, mobileNoCoursesGeneration, doc)
+        val notReadySince = settledSince(mobileNotReadySince, mobileNotReadyGeneration, doc)
+        val step = MobileAttendanceReadFlow.decideStep(
+            verified = verified,
+            verification = verification,
+            onMobilePage = onMobilePage,
+            entry = entry,
+            noCoursesSettled = now - noCoursesSince >= MOBILE_SETTLE_MS,
+            notReadySettled = now - notReadySince >= MOBILE_SETTLE_MS,
+            entryAlreadyPressed = inEntryGrace,
+        )
 
-        // NO_COURSES を「受付対象なし」と確定してよいのは、検証済みのモバイル出席登録ページ
-        // （Pky50102.xhtml）で安定して続いた場合だけ。別ページの NO_COURSES は入口リンクを押す。
-        if (verification == ClassMobileAttendanceDomExtractor.ErrorCode.NO_COURSES && onMobilePage) {
-            val since = settledSince(mobileNoCoursesSince, mobileNoCoursesGeneration, doc)
-            mobileNoCoursesSince = since
-            mobileNoCoursesGeneration = doc
-            if (SystemClock.elapsedRealtime() - since >= MOBILE_SETTLE_MS) {
+        when (step) {
+            MobileAttendanceReadFlow.Step.Capture -> {
+                mobileNoCoursesSince = null
+                mobileNoCoursesGeneration = -1L
+                if (captureMobile()) return true
+                // JSF が日付・行を描画し終えるのを待つ。出席ページに既に居るので入口は押し直さない。
+                return settleOrFailOnMobilePage(doc, onMobilePage) {
+                    mobileCaptureFailureMessage
+                        ?: "出席登録の内容を確認できませんでした。CLASS で出席状況を確認してください。"
+                }
+            }
+
+            MobileAttendanceReadFlow.Step.WaitNavigation -> {
+                mobileEntryGeneration = doc
+                mobileEntryAtElapsed = now
+                mobileToggleGeneration = -1L
+                mobileNoCoursesSince = null
+                mobileNoCoursesGeneration = -1L
+                mobileNotReadySince = null
+                mobileNotReadyGeneration = -1L
+                return false
+            }
+
+            MobileAttendanceReadFlow.Step.WaitToggle -> {
+                // メニューを開いただけ。リンクは次のポーリングで押す。
+                mobileToggleGeneration = doc
+                mobileToggleAtElapsed = now
+                mobileNoCoursesSince = null
+                mobileNoCoursesGeneration = -1L
+                mobileNotReadySince = null
+                mobileNotReadyGeneration = -1L
+                return false
+            }
+
+            MobileAttendanceReadFlow.Step.SettleNoCourses -> {
+                mobileNoCoursesSince = noCoursesSince
+                mobileNoCoursesGeneration = doc
                 mobileNoCoursesConfirmed = true
                 mobileResult = MobileAttendanceRepository.CaptureResult(
                     saved = true,
@@ -623,22 +704,60 @@ class ClassAttendanceTourService : Service() {
                 if (diagnosticLogging) android.util.Log.d("ClassMobileRead", "settled no-courses after ${MOBILE_SETTLE_MS}ms")
                 return true
             }
-            return false
-        }
 
-        mobileNoCoursesSince = null
-        mobileNoCoursesGeneration = -1L
-        // 既にモバイル出席登録ページなら入口リンクは押さず、4秒続いたら理由付きで確定する。
-        if (onMobilePage) {
-            return settleOrFailOnMobilePage(doc, true) { verification.userMessage }
-        }
-        if (mobileEntryGeneration != doc) {
-            val entry = evaluate(ClassMobileAttendanceEntryDom.SCRIPT)
-            if (entry == "\"enter\"" || entry == "\"opened\"" || entry == "enter" || entry == "opened") {
-                mobileEntryGeneration = doc
+            is MobileAttendanceReadFlow.Step.Fail -> {
+                // 確定条件（同一 document で MOBILE_SETTLE_MS 経過、またはパース不能）を
+                // 満たしたときだけ来る。理由は必ず日本語で残す。
+                mobileNoCoursesSince = null
+                mobileNoCoursesGeneration = -1L
+                val message = step.reason?.userMessage
+                    ?: verification?.userMessage
+                    ?: "出席登録の内容を確認できませんでした。"
+                mobileFailureMessage = message
+                error(message)
+            }
+
+            MobileAttendanceReadFlow.Step.KeepWaiting -> {
+                // 確定待ちのタイマーは、その段階に入ったときだけ進める。
+                if (verification == ClassMobileAttendanceDomExtractor.ErrorCode.NO_COURSES &&
+                    onMobilePage && !inEntryGrace
+                ) {
+                    mobileNoCoursesSince = noCoursesSince
+                    mobileNoCoursesGeneration = doc
+                } else if (onMobilePage && !inEntryGrace) {
+                    mobileNotReadySince = notReadySince
+                    mobileNotReadyGeneration = doc
+                }
+                return false
             }
         }
-        return false
+    }
+
+    /**
+     * [ClassMobileRead] 診断ログ。有効時だけ、PII を含まない段階情報だけを出す。
+     * 同じ内容の連続出力は [MobileAttendanceReadFlow.STAGE_LOG_INTERVAL_MS] で抑える。
+     */
+    private fun logMobileStage(
+        url: String,
+        onMobilePage: Boolean,
+        verification: ClassMobileAttendanceDomExtractor.ErrorCode?,
+        action: MobileAttendanceReadFlow.Entry?,
+    ) {
+        if (!diagnosticLogging) return
+        val path = runCatching { java.net.URI(url).path }.getOrNull()?.take(80) ?: "-"
+        val line = "stage path=$path mobilePage=$onMobilePage loading=$loading " +
+            "verify=${verification?.name ?: "OK"}" +
+            (action?.let { " entry=${it.jsValue}" } ?: "") +
+            (mobileFailureMessage?.let { " failure=$it" } ?: "")
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (line == lastMobileStageLog &&
+            now - lastMobileStageLogAt < MobileAttendanceReadFlow.STAGE_LOG_INTERVAL_MS
+        ) {
+            return
+        }
+        lastMobileStageLog = line
+        lastMobileStageLogAt = now
+        android.util.Log.d("ClassMobileRead", line)
     }
 
     /**
@@ -733,5 +852,7 @@ class ClassAttendanceTourService : Service() {
          * NO_COURSES・capture 失敗がこの時間だけ安定して続いたら結果を確定する。
          */
         const val MOBILE_SETTLE_MS = 4_000L
+        /** 入口リンクを押した後、同一 document 内の JSF 遷移完了を待つ猶予。 */
+        const val MOBILE_ENTRY_GRACE_MS = 8_000L
     }
 }
