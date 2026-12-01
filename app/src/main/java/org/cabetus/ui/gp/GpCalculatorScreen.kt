@@ -1,22 +1,30 @@
 package org.cabetus.ui.gp
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -24,23 +32,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,7 +62,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,14 +75,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.cabetus.domain.GpCalculator
 import org.cabetus.domain.GpCalculator.Grade
+import org.cabetus.ui.theme.CabetusTheme
 import java.math.BigDecimal
+import java.math.RoundingMode
 
 private val HUNDRED: BigDecimal = BigDecimal.valueOf(100)
 private const val DEFAULT_TARGET_GP = 2
 private const val DEFAULT_MAX = "100"
 private val TARGET_GPS = listOf(4, 3, 2, 1)
+
+/** 評価レールのトラック幅（ラベルはこの右側に置く）。 */
+private val RAIL_TRACK_WIDTH = 36.dp
+
+/** レールの目盛り。threshold は点数（上端が 100、下端が 0）。 */
+private data class RailMark(val label: String, val threshold: Int)
+
+private val RAIL_MARKS = listOf(
+    RailMark("S", 100),
+    RailMark("90", 90),
+    RailMark("80", 80),
+    RailMark("70", 70),
+    RailMark("60", 60),
+    RailMark("D", 0),
+)
 private const val NUMERIC_INPUT_LIMIT = 16
 private val DECIMAL_INPUT = Regex("-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)")
 private val COUNT_INPUT = Regex("-?[0-9]+")
@@ -408,6 +439,59 @@ private fun buildOutcome(
         weightSum = weightSum.takeIf { weightsComplete },
     )
 }
+/** 表示用の寄与（レールと凡例で共有）。 */
+private data class Segment(
+    val name: String,
+    val points: BigDecimal,
+    val color: Color,
+)
+
+/** 目標GPの点数（REQUIRE の破線用）。 */
+private fun targetScore(targetGp: Int): BigDecimal =
+    BigDecimal.valueOf(gradeForGp(targetGp).minimum.toLong())
+
+/** 各項目の獲得点（0〜100換算）を色付きで返す。 */
+@Composable
+private fun contributionSegments(
+    items: List<GpCalculator.Item>,
+    names: List<String>,
+): List<Segment> {
+    val palette = CabetusTheme.colors.chartSegments
+    val segments = mutableListOf<Segment>()
+    items.forEachIndexed { index, item ->
+        val weight = item.weight ?: return@forEachIndexed
+        if (weight.signum() <= 0) return@forEachIndexed
+        val point = run {
+            val attendance = item.attendance
+            if (attendance != null) {
+                val total = BigDecimal.valueOf(attendance.total.toLong())
+                if (total.signum() == 0) return@forEachIndexed
+                val attended = BigDecimal.valueOf(
+                    (attendance.present + (attendance.expectedAdditional ?: 0)).toLong(),
+                )
+                weight.multiply(attended).divide(total, 4, RoundingMode.HALF_UP)
+            } else {
+                val score = item.score ?: return@forEachIndexed
+                val max = item.max?.takeIf { it.signum() > 0 } ?: return@forEachIndexed
+                weight.multiply(score).divide(max, 4, RoundingMode.HALF_UP)
+            }
+        }
+        segments += Segment(
+            name = names.getOrNull(index)?.takeIf { it.isNotBlank() } ?: "項目${index + 1}",
+            points = point.max(BigDecimal.ZERO),
+            color = if (palette.isEmpty()) Color.Unspecified else palette[index % palette.size],
+        )
+    }
+    return segments
+}
+
+/** 項目インデックス固定のグラフ色（seg-1..6 を循環）。 */
+@Composable
+private fun chartColorFor(index: Int, fallback: Color = Color.Unspecified): Color {
+    val palette = CabetusTheme.colors.chartSegments
+    if (palette.isEmpty()) return fallback
+    return palette[index % palette.size]
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -484,106 +568,119 @@ fun GpCalculatorScreen(
         ?.takeIf { it.isNotEmpty() }
         ?.toBigDecimalOrNull()
 
+    val names = rows.map { it.displayName() }
+    val segments = contributionSegments(outcome.items, names)
+    val impossible = requirement == GpCalculator.Requirement.Impossible
+
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
-            Column {
-                TopAppBar(
-                    title = { Text("GP電卓") },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "戻る")
-                        }
-                    },
-                )
-                WeightSummaryBar(weightSum = outcome.weightSum)
-            }
+            TopAppBar(
+                title = {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text("GP電卓")
+                        Text(
+                            if (mode == GpMode.PREDICT) "予想GP" else "目標から逆算",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "戻る")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            )
         },
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .imePadding(),
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ModeSelector(
+            WeightSummaryBar(weightSum = outcome.weightSum, rows = rows)
+
+            ModeSelector(mode = mode, onModeChange = { modeName = it.name })
+
+            ResultCard(
                 mode = mode,
-                onModeChange = { modeName = it.name },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                prediction = prediction,
+                requirement = requirement,
+                targetGp = targetGp,
+                targetName = targetRow?.displayName() ?: "対象項目",
+                targetMax = targetMax,
             )
 
+            if (mode == GpMode.REQUIRE) {
+                RequirementSettingsCard(
+                    targetOptions = targetOptions,
+                    selectedId = effectiveTargetId,
+                    targetGp = targetGp,
+                    onSelectTarget = { targetId = it },
+                    onSelectGp = { targetGp = it },
+                )
+            }
+
+            // 左に入力項目、右に評価レール。verticalScroll 配下でも親の高さが
+            // 無限にならないよう、IntrinsicSize.Max で入力リストの高さに揃える。
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 16.dp, end = 12.dp, bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max)
+                    .heightIn(min = 300.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(2f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    ItemList(
-                        rows = rows,
-                        mode = mode,
-                        targetId = effectiveTargetId,
-                        onEdit = { editingId = it },
-                        onAdd = {
-                            val id = nextId
-                            nextId = nextId + 1L
-                            rows = rows + GpItemInput(
-                                id = id,
-                                name = "追加項目",
-                                weight = "",
-                                score = "",
-                                max = DEFAULT_MAX,
-                            )
-                            editingId = id
-                        },
-                    )
-
-                    if (mode == GpMode.REQUIRE) {
-                        RequirementSettingsCard(
-                            targetOptions = targetOptions,
-                            selectedId = effectiveTargetId,
-                            targetGp = targetGp,
-                            onSelectTarget = { targetId = it },
-                            onSelectGp = { targetGp = it },
+                ItemList(
+                    rows = rows,
+                    mode = mode,
+                    targetId = effectiveTargetId,
+                    segments = segments,
+                    onEdit = { editingId = it },
+                    onAdd = {
+                        val id = nextId
+                        nextId = nextId + 1L
+                        rows = rows + GpItemInput(
+                            id = id,
+                            name = "追加項目",
+                            weight = "",
+                            score = "",
+                            max = DEFAULT_MAX,
                         )
-                    }
-
-                    ResultCard(
-                        mode = mode,
-                        prediction = prediction,
-                        requirement = requirement,
-                        targetGp = targetGp,
-                        targetName = targetRow?.displayName() ?: "対象項目",
-                        targetMax = targetMax,
-                    )
-
-                    if (issues.isNotEmpty()) {
-                        IssuesCard(issues)
-                    }
-
-                    NotesCard()
-                }
-
-                Column(
+                        editingId = id
+                    },
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        prediction?.let { "${formatDecimal(it.score)}点 · GP ${it.grade.gp}" } ?: "評価目盛り",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    GradeRail(
-                        prediction = prediction,
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                    )
-                }
+                )
+                GradeRail(
+                    segments = segments,
+                    total = prediction?.score,
+                    target = if (mode == GpMode.REQUIRE) targetScore(targetGp) else null,
+                    impossible = impossible,
+                    modifier = Modifier
+                        .width(80.dp)
+                        .fillMaxHeight(),
+                )
             }
+
+            if (segments.isNotEmpty()) {
+                LegendRow(segments = segments)
+            }
+
+            if (issues.isNotEmpty()) {
+                IssuesCard(issues)
+            }
+
+            NotesCard()
+            Spacer(Modifier.height(12.dp))
         }
     }
 
@@ -611,115 +708,100 @@ fun GpCalculatorScreen(
     }
 }
 
+/**
+ * 比重の 1 行要約。項目ごとの色チップ付き % を並べ、合計を縦罫で区切る。
+ * 合計が 100% でないときは error 系の色に寄せる（数値は隠さない）。
+ */
 @Composable
-private fun WeightSummaryBar(weightSum: BigDecimal?) {
+private fun WeightSummaryBar(weightSum: BigDecimal?, rows: List<GpItemInput>) {
     val complete = weightSum?.compareTo(HUNDRED) == 0
+    val scheme = MaterialTheme.colorScheme
+    val accent = if (complete) scheme.primary else scheme.error
+    val total = weightSum ?: BigDecimal.ZERO
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = if (complete) {
-            MaterialTheme.colorScheme.surfaceVariant
-        } else {
-            MaterialTheme.colorScheme.errorContainer
-        },
-        contentColor = if (complete) {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        } else {
-            MaterialTheme.colorScheme.onErrorContainer
-        },
+        shape = MaterialTheme.shapes.medium,
+        color = scheme.surfaceContainerLow,
+        contentColor = scheme.onSurface,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("比重", style = MaterialTheme.typography.labelLarge)
-            Text(
-                if (weightSum == null) {
-                    "入力エラー / 100%"
-                } else {
-                    "${formatDecimal(weightSum)}% / 100%"
-                },
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-    }
-}
-
-/** 0〜100 の得点をレール上の高さへ変換する。成績帯は等間隔、S の上は余白にする。 */
-private fun gradeRailFraction(score: BigDecimal?): Float? {
-    if (score == null) return null
-    val value = score.toFloat().coerceIn(0f, 100f)
-    val thresholds = Grade.entries.asReversed().map { it.minimum.toFloat() }
-    for (index in thresholds.indices.reversed()) {
-        val low = thresholds[index]
-        if (value >= low) {
-            val high = if (index == thresholds.lastIndex) 100f else thresholds[index + 1]
-            val within = if (high > low) ((value - low) / (high - low)).coerceIn(0f, 1f) else 1f
-            return (index + within) / thresholds.size
-        }
-    }
-    return 0f
-}
-
-@Composable
-private fun GradeRail(
-    prediction: GpCalculator.Prediction?,
-    modifier: Modifier = Modifier,
-) {
-    val fraction = gradeRailFraction(prediction?.score)
-    val description = if (prediction == null) {
-        "評価スケール。予想結果はまだありません。"
-    } else {
-        "評価スケール。予想評価 ${prediction.grade.name}、" +
-            "予想得点 ${prediction.score.toPlainString()}点。"
-    }
-    BoxWithConstraints(
-        modifier = modifier
-            .semantics(mergeDescendants = true) { contentDescription = description }
-            .padding(vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        val minimumHeight = with(LocalDensity.current) {
-            MaterialTheme.typography.labelMedium.lineHeight.toDp() * 6
-        }
-        if (maxHeight < minimumHeight) {
-            Text(
-                prediction?.grade?.name ?: "S–D",
-                style = MaterialTheme.typography.titleMedium,
-                color = if (prediction == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-            )
-        } else {
-            val inset = maxHeight / 12f
-            Row(Modifier.fillMaxHeight(), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.width(24.dp).fillMaxHeight().padding(vertical = inset)
-                        .clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "比重",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (fraction != null && fraction > 0f) {
-                        Box(
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(fraction)
-                                .background(MaterialTheme.colorScheme.error),
-                        )
-                    }
-                }
-                Column(Modifier.fillMaxHeight().padding(start = 5.dp)) {
-                    // 目盛りは各行の中央。先頭の空行はSの上（100点）を確保する。
-                    Spacer(Modifier.weight(1f))
-                    Grade.entries.forEach { grade ->
-                        val current = prediction?.grade == grade
-                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                            HorizontalDivider(Modifier.width(8.dp), color = MaterialTheme.colorScheme.outline)
+                    rows.forEachIndexed { index, row ->
+                        val weight = parseWeight(row.weight)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(chartColorFor(index, scheme.primary))
+                                    .then(
+                                        if (weight == null || weight.signum() == 0) {
+                                            Modifier.background(
+                                                chartColorFor(index, scheme.primary).copy(alpha = 0.45f),
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            )
                             Text(
-                                grade.name,
-                                modifier = Modifier.padding(start = 5.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
-                                color = if (current) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                weight?.let { "${formatDecimal(it)}%" } ?: "—",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (weight == null) scheme.error else scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
                 }
+                VerticalDivider(Modifier.height(14.dp), color = scheme.outlineVariant)
+                Text(
+                    if (weightSum == null) "エラー / 100%" else "${formatDecimal(total)} / 100%",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (complete) scheme.onSurface else scheme.error,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            // 3dp の進捗バー。100% のときだけ primary、それ以外は error。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(scheme.surfaceContainerHigh),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth((total.toFloat() / 100f).coerceIn(0f, 1f))
+                        .fillMaxHeight()
+                        .background(accent),
+                )
             }
         }
     }
@@ -731,87 +813,22 @@ private fun ModeSelector(
     onModeChange: (GpMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("計算方法", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = mode == GpMode.PREDICT,
-                onClick = { onModeChange(GpMode.PREDICT) },
-                label = { Text("予想GP") },
-            )
-            FilterChip(
-                selected = mode == GpMode.REQUIRE,
-                onClick = { onModeChange(GpMode.REQUIRE) },
-                label = { Text("目標から逆算") },
-            )
-        }
-    }
-}
-
-@Composable
-private fun RequirementSettingsCard(
-    targetOptions: List<TargetOption>,
-    selectedId: Long,
-    targetGp: Int,
-    onSelectTarget: (Long) -> Unit,
-    onSelectGp: (Int) -> Unit,
-) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text("逆算の条件", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "正の比重の項目を1つ選び、目標GPを指定します。" +
-                    "他の項目の得点・出席見込みは入力値のまま固定して計算します。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            Text("逆算する項目", style = MaterialTheme.typography.labelLarge)
-            if (targetOptions.isEmpty()) {
-                Text(
-                    "比重が0%より大きい項目がありません。入力カードで比重を設定してください。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    targetOptions.forEach { option ->
-                        FilterChip(
-                            selected = option.id == selectedId,
-                            onClick = { onSelectTarget(option.id) },
-                            label = {
-                                Text("${option.name} ${formatDecimal(option.weight)}%")
-                            },
-                        )
-                    }
-                }
-            }
-
-            Text("目標GP", style = MaterialTheme.typography.labelLarge)
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TARGET_GPS.forEach { gp ->
-                    FilterChip(
-                        selected = gp == targetGp,
-                        onClick = { onSelectGp(gp) },
-                        label = { Text("GP$gp（${gradeForGp(gp).name}）") },
-                    )
-                }
-            }
-            Text(
-                "GP4=S、GP3=A、GP2=B、GP1=C として計算します。Dは逆算の対象外です。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FilterChip(
+            selected = mode == GpMode.PREDICT,
+            onClick = { onModeChange(GpMode.PREDICT) },
+            label = { Text("予想GP", maxLines = 1) },
+            modifier = Modifier.weight(1f),
+        )
+        FilterChip(
+            selected = mode == GpMode.REQUIRE,
+            onClick = { onModeChange(GpMode.REQUIRE) },
+            label = { Text("目標から逆算", maxLines = 1) },
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -831,6 +848,10 @@ private fun resultColors(grade: Grade?, impossible: Boolean): ResultColors {
     }
 }
 
+/**
+ * 結果カード。左に大きな値、右に評価の丸バッジ、下に短い補足。
+ * 到達不能（[GpCalculator.Requirement.Impossible]）は errorContainer に切り替える。
+ */
 @Composable
 private fun ResultCard(
     mode: GpMode,
@@ -849,130 +870,121 @@ private fun ResultCard(
         else -> null
     }
     val colors = resultColors(grade, impossible)
+    val bigValue = when {
+        mode == GpMode.PREDICT && prediction != null -> formatDecimal(prediction.score)
+        requirement is GpCalculator.Requirement.Points -> formatDecimal(requirement.points)
+        requirement is GpCalculator.Requirement.Attend -> "${requirement.additional}"
+        else -> "—"
+    }
+    val unit = when {
+        impossible -> ""
+        mode == GpMode.PREDICT -> "点"
+        requirement is GpCalculator.Requirement.Points -> "点"
+        requirement is GpCalculator.Requirement.Attend -> "回"
+        else -> "点"
+    }
+    val label = when {
+        mode == GpMode.PREDICT -> "予想GP"
+        requirement is GpCalculator.Requirement.Points -> "必要得点"
+        requirement is GpCalculator.Requirement.Attend -> "必要な追加出席"
+        impossible -> "逆算結果"
+        else -> "逆算結果"
+    }
+    val subline = when {
+        mode == GpMode.PREDICT && prediction != null ->
+            "予想得点 ${prediction.score.toPlainString()} / 100 ・ 評価 ${prediction.grade.name}"
 
-    Card(
+        mode == GpMode.PREDICT ->
+            "入力が完了すると予想GPを表示します。"
+
+        requirement is GpCalculator.Requirement.Points ->
+            "「$targetName」で GP$targetGp（${gradeForGp(targetGp).name}）に必要な得点" +
+                (targetMax?.let { "（満点 ${formatDecimal(it)}点）" } ?: "")
+
+        requirement is GpCalculator.Requirement.Attend ->
+            "「$targetName」で必要。残り${requirement.remaining}回（出席見込みは使いません）"
+
+        impossible ->
+            "「$targetName」で必要な値が満点または残り回数を超えています。"
+
+        else ->
+            "条件を満たすと必要値を表示します。"
+    }
+
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = colors.container,
-            contentColor = colors.content,
-        ),
+        shape = MaterialTheme.shapes.medium,
+        color = colors.container,
+        contentColor = colors.content,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    if (mode == GpMode.PREDICT) "予想結果" else "逆算結果",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                Text(
-                    when {
-                        mode == GpMode.PREDICT && prediction != null ->
-                            "評価 ${prediction.grade.name}"
-
-                        mode == GpMode.REQUIRE ->
-                            "GP$targetGp（${gradeForGp(targetGp).name}）"
-
-                        else -> "GP計算"
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-
-            when {
-                mode == GpMode.PREDICT && prediction != null -> {
-                    Text("予想GP", style = MaterialTheme.typography.labelMedium)
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "${prediction.grade.gp}.0",
-                        style = MaterialTheme.typography.displayMedium,
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
+                        color = colors.content.copy(alpha = 0.75f),
                     )
-                    Text(
-                        "予想得点 ${prediction.score.toPlainString()} / 100",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                }
-
-                mode == GpMode.PREDICT -> {
-                    Text(
-                        "入力が完了すると予想GPを表示します。",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "下の入力カードで比重と、出席なら今後出席見込みまで入力してください。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-
-                requirement is GpCalculator.Requirement.Points -> {
-                    Text("必要得点", style = MaterialTheme.typography.labelMedium)
-                    Text(
-                        "${formatDecimal(requirement.points)}点",
-                        style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "「$targetName」で GP$targetGp（${gradeForGp(targetGp).name}）に必要な得点",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (targetMax != null) {
+                    Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            "満点 ${formatDecimal(targetMax)}点",
-                            style = MaterialTheme.typography.bodySmall,
+                            bigValue,
+                            fontSize = 29.sp,
+                            lineHeight = 32.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = colors.content,
+                            maxLines = 1,
+                        )
+                        if (unit.isNotEmpty()) {
+                            Text(
+                                unit,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.content.copy(alpha = 0.8f),
+                                modifier = Modifier.padding(start = 3.dp, bottom = 3.dp),
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = CircleShape,
+                    color = colors.content,
+                    contentColor = colors.container,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            grade?.name ?: (if (impossible) "!" else "—"),
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
                         )
                     }
                 }
-
-                requirement is GpCalculator.Requirement.Attend -> {
-                    Text("必要な追加出席", style = MaterialTheme.typography.labelMedium)
-                    Text(
-                        if (requirement.additional == 0) {
-                            "あと0回（追加不要）"
-                        } else {
-                            "あと${requirement.additional}回"
-                        },
-                        style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "残り${requirement.remaining}回",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "「$targetName」で GP$targetGp（${gradeForGp(targetGp).name}）に必要な出席。" +
-                            "対象の出席見込みは使わず、残り回数で判定します。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-
-                impossible -> {
-                    Text(
-                        "達成できません",
-                        style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        "「$targetName」で GP$targetGp（${gradeForGp(targetGp).name}）に必要な値が、" +
-                            "満点または残り回数を超えています。比重や他の項目を見直してください。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-
-                else -> {
-                    Text(
-                        "逆算の条件を満たすと必要値を表示します。",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        "他項目の得点・出席見込みを埋めると、選んだ項目に必要な値が表示されます。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
+            }
+            Text(
+                subline,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.content.copy(alpha = 0.85f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (mode == GpMode.REQUIRE && !impossible) {
+                val target = targetScore(targetGp)
+                Text(
+                    "目標 GP$targetGp（${gradeForGp(targetGp).name}・${target.toPlainString()}点）",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.content.copy(alpha = 0.8f),
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -980,73 +992,392 @@ private fun ResultCard(
 
 @Composable
 private fun IssuesCard(issues: List<String>) {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        ),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Text("入力を確認してください", style = MaterialTheme.typography.titleSmall)
-            issues.forEach { issue ->
-                Text("・$issue", style = MaterialTheme.typography.bodyMedium)
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    "入力を確認してください",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                issues.forEach { issue ->
+                    Text("・$issue", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 入力項目リスト。枠線を外した surfaceContainerLow の面に行を並べ、
+ * 行間は HorizontalDivider で区切る。追加ボタンはリスト直下に置く。
+ */
+@Composable
+private fun ItemList(
+    rows: List<GpItemInput>,
+    mode: GpMode,
+    targetId: Long,
+    segments: List<Segment>,
+    onEdit: (Long) -> Unit,
+    onAdd: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                rows.forEachIndexed { index, item ->
+                    key(item.id) {
+                        val weight = parseWeight(item.weight)
+                        val isTarget = mode == GpMode.REQUIRE && item.id == targetId
+                        if (index > 0) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                            )
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(onClickLabel = "項目を編集") { onEdit(item.id) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(chartColorFor(index, MaterialTheme.colorScheme.primary)),
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        item.displayName(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isTarget) {
+                                        Text(
+                                            "目標",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(MaterialTheme.colorScheme.primary)
+                                                .padding(horizontal = 4.dp),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    when {
+                                        item.isAttendance && item.total.isNotBlank() ->
+                                            "出席 ${item.present} / ${item.total}回"
+
+                                        item.isAttendance -> "出席回数を入力"
+                                        item.score.isNotBlank() -> "得点 ${item.score} / ${item.max}点"
+                                        else -> "タップして入力"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                weight?.let { "${formatDecimal(it)}%" } ?: "—",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (weight == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        TextButton(
+            onClick = onAdd,
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            contentPadding = PaddingValues(vertical = 4.dp),
+        ) {
+            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+            Text(
+                "項目を追加",
+                modifier = Modifier.padding(start = 6.dp),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+/**
+ * 評価レール。下から項目ごとの寄与点を積み上げ、右側に S〜D の目盛りを置く。
+ *
+ * 高さは親の `height(IntrinsicSize.Max)` で入力リストと揃う。Canvas は
+ * Intrinsics を実装しているので `verticalScroll` 配下でも安全に高さを要求できる。
+ * 縦位置はすべて「上端からの比率」で計算する（寄与の積み上げだけが下端基準）。
+ */
+@Composable
+private fun GradeRail(
+    segments: List<Segment>,
+    total: BigDecimal?,
+    target: BigDecimal?,
+    impossible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val description = buildString {
+        append("評価レール。")
+        if (total != null) append("合計 ${total.toPlainString()}点。")
+        segments.forEach { append("${it.name} ${it.points.setScale(1, RoundingMode.HALF_UP)}点。") }
+    }
+    val gapPx = with(LocalDensity.current) { 1.dp.toPx() }
+    val labelLeftPx = with(LocalDensity.current) { (RAIL_TRACK_WIDTH + 4.dp).toPx() }
+
+    Column(
+        modifier = modifier.semantics(mergeDescendants = true) { contentDescription = description },
+        horizontalAlignment = Alignment.Start,
+    ) {
+        Layout(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(vertical = 2.dp),
+            content = {
+                // 目盛りラベル（S/90/80/70/60/D）。測定して 1 - threshold/100 の位置へ置く。
+                RAIL_MARKS.forEach { mark ->
+                    Text(
+                        mark.label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, lineHeight = 9.sp),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Canvas(
+                    Modifier
+                        .width(RAIL_TRACK_WIDTH)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(6.dp)),
+                ) {
+                    val trackHeight = size.height
+                    // 背景のトラック。
+                    drawRoundRect(
+                        color = scheme.surfaceContainerHigh,
+                        size = size,
+                        cornerRadius = CornerRadius(6.dp.toPx()),
+                    )
+                    // 寄与を下から積み上げる（1dp の隙間で区切る）。
+                    var bottom = trackHeight
+                    segments.forEach { segment ->
+                        val fraction = (segment.points.toFloat() / 100f).coerceIn(0f, 1f)
+                        val rawHeight = trackHeight * fraction
+                        if (rawHeight > 0f) {
+                            val segmentHeight = (rawHeight - gapPx).coerceAtLeast(0f)
+                            drawRect(
+                                color = if (impossible) scheme.error else segment.color,
+                                topLeft = Offset(0f, bottom - segmentHeight),
+                                size = Size(size.width, segmentHeight),
+                            )
+                            bottom -= rawHeight
+                        }
+                    }
+                    // 閾値グリッド線。上端から (1 - threshold/100) * height。
+                    RAIL_MARKS.filter { it.threshold > 0 }.forEach { mark ->
+                        val y = (1f - mark.threshold / 100f) * trackHeight
+                        drawLine(
+                            color = scheme.outlineVariant,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1.dp.toPx(),
+                        )
+                    }
+                    // 逆算モードの目標点（破線）。
+                    target?.let { value ->
+                        val fraction = (value.toFloat() / 100f).coerceIn(0f, 1f)
+                        val y = (1f - fraction) * trackHeight
+                        drawLine(
+                            color = scheme.primary,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(
+                                floatArrayOf(6.dp.toPx(), 4.dp.toPx()),
+                            ),
+                        )
+                    }
+                }
+            },
+        ) { measurables, constraints ->
+            // 先頭 6 個がラベル、最後が Canvas。
+            val labelPlaceables = measurables.dropLast(1).map {
+                it.measure(constraints.copy(minWidth = 0, minHeight = 0))
+            }
+            val canvasPlaceable = measurables.last().measure(constraints.copy(minWidth = 0))
+            val maxLabelWidth = labelPlaceables.maxOfOrNull { it.width } ?: 0
+            val width = maxOf(canvasPlaceable.width, labelLeftPx.toInt() + maxLabelWidth)
+            val height = canvasPlaceable.height
+            layout(width, height) {
+                RAIL_MARKS.forEachIndexed { index, mark ->
+                    val placeable = labelPlaceables[index]
+                    // 上端から (1 - threshold/100) の位置にラベルの中心を合わせる。
+                    val centerY = (1f - mark.threshold / 100f) * height
+                    val y = (centerY - placeable.height / 2f).toInt()
+                        .coerceIn(0, (height - placeable.height).coerceAtLeast(0))
+                    placeable.placeRelative(labelLeftPx.toInt(), y)
+                }
+                canvasPlaceable.placeRelative(0, 0)
+            }
+        }
+        Text(
+            total?.let { formatDecimal(it) } ?: "—",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (impossible) scheme.error else scheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+/** 凡例。項目名と獲得点を色付きで並べる。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LegendRow(segments: List<Segment>) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        segments.forEach { segment ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(segment.color),
+                )
+                Text(
+                    segment.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${segment.points.setScale(1, RoundingMode.HALF_UP)}点",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ItemList(
-    rows: List<GpItemInput>,
-    mode: GpMode,
-    targetId: Long,
-    onEdit: (Long) -> Unit,
-    onAdd: () -> Unit,
+private fun RequirementSettingsCard(
+    targetOptions: List<TargetOption>,
+    selectedId: Long,
+    targetGp: Int,
+    onSelectTarget: (Long) -> Unit,
+    onSelectGp: (Int) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        rows.forEach { item ->
-            key(item.id) {
-                val weight = parseWeight(item.weight)
-                val isTarget = mode == GpMode.REQUIRE && item.id == targetId
-                OutlinedCard(onClick = { onEdit(item.id) }, modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.size(10.dp).clip(RoundedCornerShape(3.dp))
-                                    .background(if (isTarget) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary),
-                            )
-                            Text(item.displayName(), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        Text(
-                            weight?.let { "${formatDecimal(it)}%" } ?: "比重エラー",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = if (weight == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("逆算の条件", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            Text(
+                "正の比重の項目を1つ選び、目標GPを指定します。他の項目の得点・出席見込みは入力値のまま固定します。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (targetOptions.isEmpty()) {
+                Text(
+                    "比重が0%より大きい項目がありません。入力項目で比重を設定してください。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    targetOptions.forEach { option ->
+                        FilterChip(
+                            selected = option.id == selectedId,
+                            onClick = { onSelectTarget(option.id) },
+                            label = { Text("${option.name} ${formatDecimal(option.weight)}%", maxLines = 1) },
                         )
-                        val detail = when {
-                            isTarget -> "逆算の対象"
-                            item.isAttendance && item.total.isNotBlank() -> "出席 ${item.present} / ${item.total}回"
-                            !item.isAttendance && item.score.isNotBlank() -> "得点 ${item.score} / ${item.max}点"
-                            else -> "タップして入力"
-                        }
-                        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
-        }
-        OutlinedButton(onClick = onAdd, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Filled.Add, contentDescription = null)
-            Text("項目を追加", modifier = Modifier.padding(start = 6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TARGET_GPS.forEach { gp ->
+                    FilterChip(
+                        selected = gp == targetGp,
+                        onClick = { onSelectGp(gp) },
+                        label = { Text("GP$gp（${gradeForGp(gp).name}）", maxLines = 1) },
+                    )
+                }
+            }
+            Text(
+                "GP4=S、GP3=A、GP2=B、GP1=C として計算します。Dは逆算の対象外です。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
+/**
+ * 項目エディタ。AlertDialog ではなく ModalBottomSheet で編集し、
+ * 入力中の値は文字列のまま保持して計算時だけ解釈する。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ItemEditorDialog(
     item: GpItemInput,
@@ -1057,16 +1388,44 @@ private fun ItemEditorDialog(
     onDismiss: () -> Unit,
     attendanceImport: @Composable (onApply: (present: Int, completed: Int) -> Unit) -> Unit,
 ) {
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(item.displayName(), maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
-                ItemEditor(item, isTarget, mode, onChange, onDelete, attendanceImport)
+        sheetState = sheetState,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    item.displayName(),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (onDelete != null) {
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Filled.Delete, contentDescription = "この項目を削除")
+                    }
+                }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完了") } },
-    )
+            ItemEditor(item, isTarget, mode, onChange, attendanceImport)
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                contentPadding = PaddingValues(vertical = 10.dp),
+            ) {
+                Text("完了", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
 }
 
 @Composable
@@ -1075,31 +1434,24 @@ private fun ItemEditor(
     isTarget: Boolean,
     mode: GpMode,
     onChange: (GpItemInput) -> Unit,
-    onDelete: (() -> Unit)?,
     attendanceImport: @Composable (onApply: (present: Int, completed: Int) -> Unit) -> Unit,
 ) {
     val hideTargetScore = isTarget && mode == GpMode.REQUIRE && !item.isAttendance
     val hideTargetEstimate = isTarget && mode == GpMode.REQUIRE && item.isAttendance
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
+        if (isTarget) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ) {
                 Text(
-                    if (item.isAttendance) "出席" else "評価項目",
-                    style = MaterialTheme.typography.titleMedium,
+                    "逆算の対象",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                 )
-                if (isTarget) {
-                    Text(
-                        "逆算の対象",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-            if (onDelete != null) {
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "この項目を削除")
-                }
             }
         }
 
@@ -1122,6 +1474,8 @@ private fun ItemEditor(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
             modifier = Modifier.fillMaxWidth(),
         )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
         if (item.isAttendance) {
             AttendanceFields(
@@ -1210,7 +1564,7 @@ private fun AttendanceFields(
             val remaining = total - completed
             Text(
                 "残り${remaining}回。見込みが空欄でも、残り0回なら0として扱います。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -1225,10 +1579,10 @@ private fun AttendanceImportSlot(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
-        Text("保存済みの出席記録", style = MaterialTheme.typography.labelLarge)
+        Text("保存済みの出席記録", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
         Text(
             "取り込むと、出席済み回数と終了済み回数だけを更新します。",
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         attendanceImport { present, completed ->
@@ -1286,50 +1640,49 @@ private fun InfoLine(text: String) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
         Text(
             text,
             modifier = Modifier.padding(10.dp),
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.labelSmall,
         )
     }
 }
 
 @Composable
 private fun NotesCard() {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text("この試算について", style = MaterialTheme.typography.titleSmall)
+            Text("この試算について", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
             Text(
                 "・科目独自の合格条件（出席回数の下限、課題ごとの必須条件など）は反映しません。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
             )
             Text(
                 "・遅刻・早退・公欠の扱いは、科目や教員の基準と異なる場合があります。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
             )
             Text(
                 "・GPの閾値は S=90、A=80、B=70、C=60、D=0 として計算します。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
             )
             Text(
                 "・総合点の表示は小数第2位まで。必要得点は1点単位で切り上げます（小数の満点を超える場合は満点まで）。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
             )
             Text(
                 "・入力内容に基づく試算です。正式な評価はシラバスや授業の案内を確認してください。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
             )
         }
     }
