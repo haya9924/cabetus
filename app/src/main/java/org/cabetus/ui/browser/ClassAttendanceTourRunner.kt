@@ -6,6 +6,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.cabetus.data.classweb.ClassAttendanceDetailDomExtractor
 import org.cabetus.data.classweb.ClassAttendanceImportPreview
 import org.cabetus.data.classweb.ClassAttendanceListDomExtractor
+import org.cabetus.data.classweb.ClassAttendanceSyncDom
 import org.cabetus.data.classweb.ClassAttendanceTour
 import org.cabetus.data.classweb.asProvisional
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,7 +42,7 @@ class ClassAttendanceTourRunner(
     private val isAlive: () -> Boolean = { true },
     private val previewLoader: suspend (ClassAttendanceDetailDomExtractor.ExtractedDetail) ->
         ClassAttendanceImportPreview,
-    private val syncPreviewLoader: (suspend (ClassAttendanceListDomExtractor.Row, ClassAttendanceDetailDomExtractor.ExtractedDetail, org.cabetus.data.classweb.ClassAttendanceSyncDom.Context) -> ClassAttendanceImportPreview)? = null,
+    private val syncPreviewLoader: (suspend (ClassAttendanceListDomExtractor.Row, ClassAttendanceDetailDomExtractor.ExtractedDetail, ClassAttendanceSyncDom.Context) -> ClassAttendanceImportPreview)? = null,
     private val stepTimeoutMs: Long = DEFAULT_STEP_TIMEOUT_MS,
     private val totalTimeoutMs: Long = DEFAULT_TOTAL_TIMEOUT_MS,
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
@@ -85,25 +86,128 @@ class ClassAttendanceTourRunner(
         shouldCancel: () -> Boolean,
     ): Outcome {
         val rosterStep = poll(shouldCancel) { readRosterAttempt(initial = true, shouldCancel) }
-        val roster = when (rosterStep) {
+        var roster = when (rosterStep) {
             is Step.Ready -> rosterStep.value
             is Step.Failed -> return Outcome.NotStarted(rosterStep.message)
             Step.Cancelled -> return Outcome.NotStarted(CANCELLED_MESSAGE)
         }
+        firstPageRoster = roster
 
         var syncContext: org.cabetus.data.classweb.ClassAttendanceSyncDom.Context? = null
+        // 「全件表示」が無く、ページ送りしかない場合だけ true（複数ページを順に読む）。
+        var paging = false
         if (syncPreviewLoader != null) {
-            val evaluated = evaluateRaw(org.cabetus.data.classweb.ClassAttendanceSyncDom.SCRIPT, shouldCancel)
-            syncContext = (evaluated as? Evaluation.Value)?.raw?.let(org.cabetus.data.classweb.ClassAttendanceSyncDom::parse)
-                ?: return Outcome.NotStarted("年度・学期または全件表示を確認できません。ページ送りのある一覧は未対応です。")
-            val codes = roster.map { org.cabetus.data.classweb.ClassAttendanceSyncDom.courseCode(it.label) }
-            if (codes.any { it == null } || codes.distinct().size != codes.size) return Outcome.NotStarted("科目コードを一意に確認できません。")
+            when (val read = readSyncContext(shouldCancel)) {
+                SyncRead.Cancelled -> return Outcome.NotStarted(CANCELLED_MESSAGE)
+                is SyncRead.Failed -> return Outcome.NotStarted(read.result.message)
+                is SyncRead.Ready -> syncContext = read.context
+                is SyncRead.Paginated -> {
+                    // 年度・学期は確定している。まず「全件表示」への切り替えを 1 回だけ試す。
+                    syncContext = read.context
+                    val expanded = expandAllPages(shouldCancel)
+                    if (expanded == ClassAttendanceSyncDom.Action.CLICKED ||
+                        expanded == ClassAttendanceSyncDom.Action.SELECTED
+                    ) {
+                        when (val resolved = awaitSyncContext(shouldCancel)) {
+                            is Step.Ready -> syncContext = resolved.value
+                            Step.Cancelled -> return Outcome.NotStarted(CANCELLED_MESSAGE)
+                            is Step.Failed -> paging = true
+                        }
+                    } else {
+                        paging = true
+                    }
+                    if (!paging) {
+                        // 展開後の一覧 DOM が安定するまで待ってから、必ず再検証する
+                        // （未展開・未反映のまま成功扱いしない）。
+                        awaitListReady(shouldCancel)
+                        when (val reread = readSyncContext(shouldCancel)) {
+                            is SyncRead.Ready -> syncContext = reread.context
+                            is SyncRead.Paginated -> {
+                                syncContext = reread.context ?: syncContext
+                                paging = true
+                            }
+                            is SyncRead.Failed -> return Outcome.NotStarted(reread.result.message)
+                            SyncRead.Cancelled -> return Outcome.NotStarted(CANCELLED_MESSAGE)
+                        }
+                        if (!paging) {
+                            // 「全件表示」で行が増えているため、展開後の一覧を読み直す。
+                            // 事前に読んだ roster のままだと、増えた行が巡回されない。
+                            when (
+                                val expandedRoster = poll(shouldCancel) {
+                                    readRosterAttempt(initial = true, shouldCancel)
+                                }
+                            ) {
+                                is Step.Ready -> {
+                                    roster = expandedRoster.value
+                                    firstPageRoster = roster
+                                }
+                                is Step.Failed ->
+                                    return Outcome.NotStarted(expandedRoster.message)
+                                Step.Cancelled -> return Outcome.NotStarted(CANCELLED_MESSAGE)
+                            }
+                        }
+                    }
+                }
+            }
+            if (syncContext == null) {
+                return Outcome.NotStarted(
+                    ClassAttendanceSyncDom.ErrorCode.INVALID_RESULT.userMessage,
+                )
+            }
+            // 行の科目コードは、どのページでも一意に決まる必要がある。
+            val codes = roster.map { ClassAttendanceSyncDom.courseCode(it.label) }
+            if (codes.any { it == null } || codes.distinct().size != codes.size) {
+                return Outcome.NotStarted("科目コードを一意に確認できません。")
+            }
         }
-        baselineContext = syncContext
-        val initial = ClassAttendanceTour.start(roster)
-            ?: return Outcome.NotStarted(
-                ClassAttendanceListDomExtractor.ErrorCode.LIST_ITEM_MISMATCH.userMessage,
-            )
+
+        pagesExpected = paging
+        var pageIndex = 0
+        var pageRoster = roster
+        var pageContext = syncContext
+        val pages = mutableListOf<ClassAttendanceTour.State>()
+
+        while (true) {
+            currentPageIndex = pageIndex
+            currentPageRoster = pageRoster
+            baselineContext = pageContext
+            val pageState = runPage(pageRoster, onState, shouldCancel)
+                ?: return Outcome.NotStarted(
+                    ClassAttendanceListDomExtractor.ErrorCode.LIST_ITEM_MISMATCH.userMessage,
+                )
+            pages += pageState
+
+            val nextPageWanted = paging &&
+                pageState.phase == ClassAttendanceTour.Phase.COMPLETE &&
+                !pageState.cancelled &&
+                pageState.stopReason == null &&
+                pageState.total > 0 &&
+                pageIndex + 1 < ClassAttendanceSyncDom.MAX_PAGES
+            if (!nextPageWanted) break
+
+            when (val nav = nextPage(pageRoster, shouldCancel)) {
+                is PageNav.Ready -> {
+                    pageIndex++
+                    pageRoster = nav.roster
+                    pageContext = nav.context ?: pageContext
+                }
+                PageNav.None -> break
+                PageNav.Cancelled -> break
+            }
+        }
+
+        val finalState = if (pages.size <= 1) pages.single() else mergePages(pages)
+        if (pages.size > 1) onState(finalState)
+        return Outcome.Started(finalState)
+    }
+
+    /** 1 ページ分の巡回（従来どおり「一覧 → 詳細 → 戻る」を繰り返す）。 */
+    private suspend fun runPage(
+        roster: List<ClassAttendanceListDomExtractor.Row>,
+        onState: (ClassAttendanceTour.State) -> Unit,
+        shouldCancel: () -> Boolean,
+    ): ClassAttendanceTour.State? {
+        val initial = ClassAttendanceTour.start(roster) ?: return null
         onState(initial)
 
         // 途中で停止しても部分結果を失わないよう、常に最新の状態を保持する。
@@ -144,11 +248,181 @@ class ClassAttendanceTourRunner(
         } else {
             latest = finished
         }
-        return Outcome.Started(latest)
+        return latest
     }
 
     private var lastProbe = "未確認"
     private var baselineContext: org.cabetus.data.classweb.ClassAttendanceSyncDom.Context? = null
+    private var pagesExpected = false
+    private var currentPageIndex = 0
+    private var currentPageRoster: List<ClassAttendanceListDomExtractor.Row> = emptyList()
+    private var firstPageRoster: List<ClassAttendanceListDomExtractor.Row> = emptyList()
+
+    /** [ClassAttendanceSyncDom.SCRIPT] 1 回分の解釈結果。 */
+    private sealed interface SyncRead {
+        data class Ready(val context: ClassAttendanceSyncDom.Context) : SyncRead
+        data class Paginated(val context: ClassAttendanceSyncDom.Context?) : SyncRead
+        data class Failed(val result: ClassAttendanceSyncDom.ParseResult) : SyncRead
+        data object Cancelled : SyncRead
+    }
+
+    private sealed interface PageNav {
+        data class Ready(
+            val roster: List<ClassAttendanceListDomExtractor.Row>,
+            val context: ClassAttendanceSyncDom.Context?,
+        ) : PageNav
+        data object None : PageNav
+        data object Cancelled : PageNav
+    }
+
+    /** 同期用の年度・学期・ページ送り判定を 1 回だけ読む。 */
+    private suspend fun readSyncContext(shouldCancel: () -> Boolean): SyncRead {
+        val evaluated = evaluateRaw(ClassAttendanceSyncDom.SCRIPT, shouldCancel)
+        val raw = when (evaluated) {
+            is Evaluation.Value -> evaluated.raw
+            Evaluation.Cancelled -> return SyncRead.Cancelled
+            Evaluation.TimedOut -> return SyncRead.Failed(
+                ClassAttendanceSyncDom.ParseResult(
+                    context = null,
+                    errorCode = ClassAttendanceSyncDom.ErrorCode.SCRIPT_FAILED.jsCode,
+                    errorMessage = ClassAttendanceSyncDom.ErrorCode.SCRIPT_FAILED.userMessage,
+                ),
+            )
+        }
+        val result = ClassAttendanceSyncDom.parseResult(raw)
+        return when {
+            result.isSuccess -> SyncRead.Ready(result.context!!)
+            result.isPaginationActive -> SyncRead.Paginated(result.paginationContext)
+            else -> SyncRead.Failed(result)
+        }
+    }
+
+    /** 「全件表示」への切り替えを 1 回だけ試す（副作用は一覧の表示件数だけ）。 */
+    private suspend fun expandAllPages(shouldCancel: () -> Boolean): ClassAttendanceSyncDom.Action {
+        val evaluated = evaluateRaw(ClassAttendanceSyncDom.EXPAND_ALL_SCRIPT, shouldCancel)
+        val raw = (evaluated as? Evaluation.Value)?.raw
+        return ClassAttendanceSyncDom.parseAction(raw)
+    }
+
+    /** 一覧へ戻った時点の年度・学期。ページ送り中でも確定値があればそれを使う。 */
+    private suspend fun readSyncIdentity(
+        shouldCancel: () -> Boolean,
+    ): ClassAttendanceSyncDom.Context? = when (val read = readSyncContext(shouldCancel)) {
+        is SyncRead.Ready -> read.context
+        is SyncRead.Paginated -> read.context
+        SyncRead.Cancelled -> null
+        is SyncRead.Failed -> null
+    }
+
+    /** 一覧だけが表示されている（＝行が読める）状態になるまで待つ。 */
+    private suspend fun awaitListReady(shouldCancel: () -> Boolean) {
+        poll(shouldCancel) {
+            when (val screen = readScreenState(shouldCancel)) {
+                is Attempt.Failed -> Attempt.Failed(screen.message)
+                Attempt.Retry -> Attempt.Retry
+                is Attempt.Ready -> if (screen.value.isListOnly) Attempt.Ready(Unit) else Attempt.Retry
+            }
+        }
+    }
+
+    /** 展開後の一覧が安定するまで待つ。ページ送りが残る場合は呼び出し側が複数ページへ切り替える。 */
+    private suspend fun awaitSyncContext(
+        shouldCancel: () -> Boolean,
+    ): Step<ClassAttendanceSyncDom.Context> = poll(shouldCancel) {
+        when (val read = readSyncContext(shouldCancel)) {
+            is SyncRead.Ready -> Attempt.Ready(read.context)
+            is SyncRead.Paginated -> Attempt.Retry
+            SyncRead.Cancelled -> Attempt.Retry
+            is SyncRead.Failed -> when (read.result.errorCode) {
+                ClassAttendanceSyncDom.ErrorCode.UNEXPECTED_PAGE.jsCode ->
+                    Attempt.Failed(read.result.message)
+                else -> Attempt.Retry
+            }
+        }
+    }
+
+    /**
+     * 次ページへ送り、一覧が実際に切り替わるまで待つ。
+     * 次ページが無い（`none`）・変更を確認できない場合は [PageNav.None]。
+     */
+    private suspend fun nextPage(
+        previous: List<ClassAttendanceListDomExtractor.Row>,
+        shouldCancel: () -> Boolean,
+    ): PageNav {
+        val evaluated = evaluateRaw(ClassAttendanceSyncDom.NEXT_PAGE_SCRIPT, shouldCancel)
+        val action = ClassAttendanceSyncDom.parseAction((evaluated as? Evaluation.Value)?.raw)
+        if (action != ClassAttendanceSyncDom.Action.CLICKED) return PageNav.None
+
+        return when (val changed = poll(shouldCancel) { rosterChangedAttempt(previous, shouldCancel) }) {
+            is Step.Ready -> {
+                val context = when (val read = readSyncContext(shouldCancel)) {
+                    is SyncRead.Ready -> read.context
+                    is SyncRead.Paginated -> read.context
+                    SyncRead.Cancelled -> null
+                    is SyncRead.Failed -> null
+                }
+                PageNav.Ready(changed.value, context)
+            }
+            is Step.Failed -> PageNav.None
+            Step.Cancelled -> PageNav.Cancelled
+        }
+    }
+
+    /** 一覧が [previous] と異なる状態で読めるまで待つ。 */
+    private suspend fun rosterChangedAttempt(
+        previous: List<ClassAttendanceListDomExtractor.Row>,
+        shouldCancel: () -> Boolean,
+    ): Attempt<List<ClassAttendanceListDomExtractor.Row>> {
+        val screen = readScreenState(shouldCancel)
+        when (screen) {
+            is Attempt.Failed -> return screen
+            Attempt.Retry -> return Attempt.Retry
+            is Attempt.Ready -> if (!screen.value.isListOnly) return Attempt.Retry
+        }
+        val listRaw = evaluateRaw(ClassAttendanceListDomExtractor.LIST_SCRIPT, shouldCancel)
+        val raw = when (listRaw) {
+            is Evaluation.Value -> listRaw.raw
+            Evaluation.Cancelled -> return Attempt.Retry
+            Evaluation.TimedOut -> return Attempt.Retry
+        }
+        val roster = ClassAttendanceListDomExtractor.parseListResult(raw)
+        if (roster.error != null) return Attempt.Retry
+        if (roster.rows.isEmpty()) return Attempt.Retry
+        if (ClassAttendanceTour.sameRoster(previous, roster.rows)) return Attempt.Retry
+        return Attempt.Ready(roster.rows)
+    }
+
+    /**
+     * 詳細の「戻る」が常に 1 ページ目へ戻る実装への追従。
+     * 現在ページの一覧が得られるまで次ページ送りを繰り返す。
+     */
+    private suspend fun reconnectToPage(
+        targetPage: Int,
+        shouldCancel: () -> Boolean,
+    ): List<ClassAttendanceListDomExtractor.Row>? {
+        var current = firstPageRoster
+        for (page in 0 until targetPage) {
+            if (shouldCancel() || !isAlive()) return null
+            when (val nav = nextPage(current, shouldCancel)) {
+                is PageNav.Ready -> current = nav.roster
+                PageNav.None, PageNav.Cancelled -> return null
+            }
+        }
+        return current
+    }
+
+    /** 複数ページ分の [ClassAttendanceTour.State] を 1 つにまとめる。 */
+    private fun mergePages(pages: List<ClassAttendanceTour.State>): ClassAttendanceTour.State {
+        val last = pages.last()
+        return ClassAttendanceTour.State(
+            phase = last.phase,
+            roster = pages.first().roster,
+            items = pages.flatMap { it.items },
+            currentIndex = last.currentIndex,
+            stopReason = last.stopReason,
+            cancelled = pages.any { it.cancelled },
+        )
+    }
 
     private suspend fun advance(
         state: ClassAttendanceTour.State,
@@ -207,11 +481,31 @@ class ClassAttendanceTourRunner(
                                     val preview = try {
                                         if (syncPreviewLoader != null) {
                                             val row = state.currentItem!!.row
-                                            val code = org.cabetus.data.classweb.ClassAttendanceSyncDom.courseCode(row.label)
-                                            val evaluated = evaluateRaw(org.cabetus.data.classweb.ClassAttendanceSyncDom.SCRIPT, shouldCancel)
-                                            val context = (evaluated as? Evaluation.Value)?.raw?.let(org.cabetus.data.classweb.ClassAttendanceSyncDom::parse)
-                                            require(context != null && context.year == baselineContext?.year && context.term == baselineContext?.term && context.codes == listOf(code))
-                                            syncPreviewLoader.invoke(row, extracted.value, context)
+                                            val code = ClassAttendanceSyncDom.courseCode(row.label)
+                                            require(code != null)
+                                            // 詳細ページで読めたコードか、一覧ページで確認したコードに
+                                            // 含まれるときだけ保存する（推測では補完しない）。
+                                            val evaluated = evaluateRaw(ClassAttendanceSyncDom.SCRIPT, shouldCancel)
+                                            val context = (evaluated as? Evaluation.Value)?.raw
+                                                ?.let(ClassAttendanceSyncDom::parse)
+                                            require(context != null)
+                                            require(context.year == baselineContext?.year &&
+                                                context.term == baselineContext?.term)
+                                            require(
+                                                context.codes == listOf(code) ||
+                                                    (context.codes.isEmpty() &&
+                                                        baselineContext?.codes?.contains(code) == true),
+                                            )
+                                            // ClassAttendanceSyncRepository.save() は
+                                            // context.codes == listOf(code) を要求する。
+                                            // 詳細で code を読めず一覧で確認済みの場合は、
+                                            // 確認済みの 1 件だけを渡す（推測では補完しない）。
+                                            val verified = if (context.codes == listOf(code)) {
+                                                context
+                                            } else {
+                                                context.copy(codes = listOf(code))
+                                            }
+                                            syncPreviewLoader.invoke(row, extracted.value, verified)
                                         } else previewLoader(extracted.value)
                                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                       catch (_: Exception) { null }
@@ -249,16 +543,37 @@ class ClassAttendanceTourRunner(
             }
 
             ClassAttendanceTour.Phase.VERIFY_LIST -> {
-                when (
-                    val listStep = poll(shouldCancel) {
-                        readRosterAttempt(initial = false, shouldCancel)
+                // 詳細から戻った直後の一覧を検証する。複数ページ時は、``戻る`` が常に
+                // 1 ページ目へ戻る実装にも追従し、必要なら次ページを送り直す。
+                var listStep = poll(shouldCancel) {
+                    readRosterAttempt(initial = false, shouldCancel)
+                }
+                if (pagesExpected && currentPageIndex > 0) {
+                    val current = (listStep as? Step.Ready)?.value
+                    if (current != null &&
+                        ClassAttendanceTour.sameRoster(firstPageRoster, current) &&
+                        !ClassAttendanceTour.sameRoster(currentPageRoster, current)
+                    ) {
+                        val restored = reconnectToPage(currentPageIndex, shouldCancel)
+                        if (restored != null) {
+                            listStep = poll(shouldCancel) {
+                                readRosterAttempt(initial = false, shouldCancel)
+                            }
+                        }
                     }
-                ) {
+                }
+                when (listStep) {
                     is Step.Ready -> {
                         if (syncPreviewLoader != null) {
-                            val evaluated = evaluateRaw(org.cabetus.data.classweb.ClassAttendanceSyncDom.SCRIPT, shouldCancel)
-                            val context = (evaluated as? Evaluation.Value)?.raw?.let(org.cabetus.data.classweb.ClassAttendanceSyncDom::parse)
-                            if (context == null || context.year != baselineContext?.year || context.term != baselineContext?.term) return stop("年度・学期が変更されたため停止しました。")
+                            // 一覧へ戻った時点で年度・学期が変わっていないことを確認する。
+                            // ページ送り中でも年度・学期は確定しているため、その値で照合する。
+                            val identity = readSyncIdentity(shouldCancel)
+                            val expected = baselineContext
+                            if (identity == null || expected == null ||
+                                identity.year != expected.year || identity.term != expected.term
+                            ) {
+                                return stop("年度・学期が変更されたため停止しました。")
+                            }
                         }
                         update(ClassAttendanceTour.onListReverified(state, listStep.value))
                     }
