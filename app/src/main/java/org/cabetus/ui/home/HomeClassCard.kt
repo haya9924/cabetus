@@ -1,12 +1,12 @@
 package org.cabetus.ui.home
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
@@ -75,7 +76,12 @@ internal data class LetusPickerTarget(
 
 private val HERO_ON_CONTAINER_ALPHA = 0.8f
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * 今日の授業のヒーローカード。
+ *
+ * 実施中のコマ・次のコマ・出席状況・接続状況を 1 枚の primaryContainer 面にまとめ、
+ * 主操作は塗り（CLASS）、アウトライン（LETUS）、テキスト（詳細）の 3 段階にする。
+ */
 @Composable
 internal fun ClassCard(
     state: HomeClassState,
@@ -169,9 +175,6 @@ internal fun ClassCard(
                     )
                 }
             }
-            if (next != null) {
-                NextClassBlock(next, timeline.now)
-            }
             // 出席状況は実施中のコマの有無によらず、CLASS の画面に写した授業ブロックだけで示す。
             AttendancePanelSection(
                 courses = attendancePanel,
@@ -180,14 +183,15 @@ internal fun ClassCard(
                 canRefreshMobile = canRefreshMobile,
                 onRefreshMobile = onRefreshMobile,
             )
-            if (timeline.slots.isNotEmpty()) {
-                TodaySlotsRow(timeline.slots)
-            }
 
             if (letusLink != null && !letusLink.isCourseSpecific && !showDetails) {
                 Text(letusLink.detailText, style = MaterialTheme.typography.labelSmall, color = heroSecondary)
             }
             if (showDetails) {
+                // 今日のコマ一覧は展開時だけ出す（折りたたみ時はヒーローをコンパクトに保つ）。
+                if (timeline.slots.isNotEmpty()) {
+                    TodaySlotsRow(timeline.slots)
+                }
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (letusLink != null) {
                         Text(
@@ -235,43 +239,73 @@ internal fun ClassCard(
                 }
             }
 
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Button(
-                    onClick = onOpenClass,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.heightIn(min = 34.dp),
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("CLASS", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, maxLines = 1)
-                }
-                if (current != null) {
-                    if (courseLink != null) {
-                        OutlinedButton(
-                            onClick = { onOpenLetus(courseLink.url) },
-                            border = BorderStroke(1.dp, onHero.copy(alpha = 0.34f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = onHero),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.heightIn(min = 34.dp),
-                        ) {
-                            Text("この授業のLETUS", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, maxLines = 1)
-                        }
-                    } else {
-                        // 実施中の授業ではトップへ逃がさず、対応付けを促す。
-                        OutlinedButton(
-                            onClick = onConfigureLetus,
-                            border = BorderStroke(1.dp, onHero.copy(alpha = 0.34f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = onHero),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.heightIn(min = 34.dp),
-                        ) {
-                            Text("この授業のLETUSを設定", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Button(
+                        onClick = onOpenClass,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 34.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.CalendarToday,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            "CLASS",
+                            modifier = Modifier.padding(start = 5.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (current != null) {
+                        if (courseLink != null) {
+                            OutlinedButton(
+                                onClick = { onOpenLetus(courseLink.url) },
+                                border = BorderStroke(1.dp, onHero.copy(alpha = 0.34f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = onHero),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f, fill = false).heightIn(min = 34.dp),
+                            ) {
+                                Text(
+                                    "この授業のLETUS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else {
+                            // 実施中の授業ではトップへ逃がさず、対応付けを促す。
+                            OutlinedButton(
+                                onClick = onConfigureLetus,
+                                border = BorderStroke(1.dp, onHero.copy(alpha = 0.34f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = onHero),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f, fill = false).heightIn(min = 34.dp),
+                            ) {
+                                Text(
+                                    "この授業のLETUSを設定",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -290,8 +324,12 @@ internal fun ClassCard(
                 }
             }
 
+            if (next != null) {
+                NextClassBlock(next, timeline.now)
+            }
+
             // 接続状況は同じ面の最下部に小さな補助行として統合する。
-            HorizontalDivider(color = onHero.copy(alpha = 0.16f))
+            HorizontalDivider(color = onHero.copy(alpha = 0.12f))
             HeroNetworkRow(
                 campusLabel = campusLabel,
                 checking = mobile.running,
@@ -303,17 +341,30 @@ internal fun ClassCard(
 }
 
 
-/** 丸い状態ピル。 */
+/** 丸い状態ピル。実施中は本文の前に小さなドットを添える。 */
 @Composable
-private fun StatusPill(label: String, container: androidx.compose.ui.graphics.Color, content: androidx.compose.ui.graphics.Color) {
+private fun StatusPill(
+    label: String,
+    container: androidx.compose.ui.graphics.Color,
+    content: androidx.compose.ui.graphics.Color,
+    showDot: Boolean = false,
+) {
     Surface(color = container, contentColor = content, shape = CircleShape) {
-        Text(
-            label,
+        Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (showDot) {
+                Box(Modifier.size(5.dp).background(content, CircleShape))
+            }
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -437,48 +488,61 @@ internal fun LetusCoursePickerDialog(
 @Composable
 private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
     val onHero = MaterialTheme.colorScheme.onPrimaryContainer
-    val heroSecondary = onHero.copy(alpha = HERO_ON_CONTAINER_ALPHA)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.small,
-        color = onHero.copy(alpha = 0.07f),
-        contentColor = onHero,
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
+    val start = next.start
+    val startText = if (start != null) "%02d:%02d〜".format(start.hour, start.minute) else "時刻未設定"
+    val roomOrOnline = when {
+        next.isOnline -> "オンライン"
+        !next.room.isNullOrBlank() -> "教室 ${next.room}"
+        else -> null
+    }
+    val bottomText = buildString {
+        append(startText)
+        if (roomOrOnline != null) append("　·　").append(roomOrOnline)
+        if (start != null && now != null) {
+            append("（開始まで ")
+            append(
+                ClassTimelineResolver.formatDuration(
+                    ClassTimelineResolver.secondsUntil(start, now.toLocalTime()),
+                ),
+            )
+            append("）")
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = onHero.copy(alpha = 0.16f))
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Text("次の授業", style = MaterialTheme.typography.labelSmall, color = heroSecondary, maxLines = 1)
             Text(
-                "${next.period}限　${next.name}${next.roomSuffix()}",
-                style = MaterialTheme.typography.bodyMedium,
+                "次の授業",
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = onHero,
+                color = onHero.copy(alpha = 0.8f),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = false,
+                modifier = Modifier.alignByBaseline(),
             )
-            val start = next.start
-            Text(
-                buildString {
-                    if (start != null) {
-                        append("%02d:%02d〜".format(start.hour, start.minute))
-                        if (now != null) {
-                            append("　開始まで ")
-                            append(
-                                ClassTimelineResolver.formatDuration(
-                                    ClassTimelineResolver.secondsUntil(start, now.toLocalTime()),
-                                ),
-                            )
-                        }
-                    } else {
-                        append("時刻未設定")
-                    }
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = heroSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(
+                modifier = Modifier.weight(1f).alignByBaseline(),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    "${next.period}限　${next.name}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = onHero,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    bottomText,
+                    fontSize = 11.sp,
+                    color = onHero.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -552,6 +616,7 @@ private fun TodaySlotChip(slot: ClassSlotState, modifier: Modifier) {
 private fun CurrentClassBlock(slot: ClassSlotState, onCollapse: (() -> Unit)? = null) {
     val onHero = MaterialTheme.colorScheme.onPrimaryContainer
     val heroSecondary = onHero.copy(alpha = HERO_ON_CONTAINER_ALPHA)
+    val ongoing = slot.phase == ClassPhase.ONGOING
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             Modifier
@@ -570,45 +635,43 @@ private fun CurrentClassBlock(slot: ClassSlotState, onCollapse: (() -> Unit)? = 
                     },
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             StatusPill(
                 label = phaseLabel(slot.phase),
-                container = if (slot.phase == ClassPhase.ONGOING) {
+                container = if (ongoing) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     onHero.copy(alpha = 0.12f)
                 },
-                content = if (slot.phase == ClassPhase.ONGOING) {
+                content = if (ongoing) {
                     MaterialTheme.colorScheme.onPrimary
                 } else {
                     onHero
                 },
+                showDot = ongoing,
             )
-            Text(
-                compactRoomTime(slot),
-                style = MaterialTheme.typography.labelMedium,
-                color = heroSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                "${slot.period}限",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = heroSecondary,
-                maxLines = 1,
-                softWrap = false,
-            )
-            if (onCollapse != null) {
-                // 折りたたみ導線（AssignmentsScreen の CalendarFoldRow と同じ向き）。
-                Icon(
-                    Icons.Filled.KeyboardArrowUp,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                    tint = heroSecondary,
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${slot.period}限",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = heroSecondary,
+                    maxLines = 1,
+                    softWrap = false,
                 )
+                if (onCollapse != null) {
+                    // 折りたたみ導線（AssignmentsScreen の CalendarFoldRow と同じ向き）。
+                    Icon(
+                        Icons.Filled.KeyboardArrowUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = heroSecondary,
+                    )
+                }
             }
         }
         Text(
@@ -620,6 +683,15 @@ private fun CurrentClassBlock(slot: ClassSlotState, onCollapse: (() -> Unit)? = 
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        heroTimeMeta(slot)?.let { meta ->
+            Text(
+                meta,
+                fontSize = 12.sp,
+                color = heroSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         // 授業自体の残り時間。出席確認の残り時間とは別に、ラベルで区別する。
         slot.remainingSeconds?.let { remaining ->
             Text(
@@ -809,8 +881,8 @@ private fun AttendanceStatusPill(attendance: MobileAttendanceEvidence.Display) {
             label,
             modifier = Modifier
                 .widthIn(max = 220.dp)
-                .padding(horizontal = 10.dp, vertical = 3.dp),
-            style = MaterialTheme.typography.labelMedium,
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -819,21 +891,26 @@ private fun AttendanceStatusPill(attendance: MobileAttendanceEvidence.Display) {
 }
 
 
-/** 教室が分かる場合だけ添え、時刻と 1 行にまとめる。 */
-private fun compactRoomTime(slot: ClassSlotState): String {
-    val roomPart = when {
-        slot.isOnline -> "オンライン"
-        !slot.room.isNullOrBlank() -> slot.room
-        else -> null
-    }
+/** 授業時刻と教室（またはオンライン）を 1 行のメタ情報にまとめる。 */
+private fun heroTimeMeta(slot: ClassSlotState): String? {
     val start = slot.start
     val end = slot.end
-    val timePart = if (start != null && end != null) {
-        "%02d:%02d〜%02d:%02d".format(start.hour, start.minute, end.hour, end.minute)
-    } else {
-        start?.let { "%02d:%02d〜".format(it.hour, it.minute) }
+    val timePart = when {
+        start != null && end != null -> "%02d:%02d〜%02d:%02d".format(
+            start.hour, start.minute, end.hour, end.minute,
+        )
+        start != null -> "%02d:%02d〜".format(start.hour, start.minute)
+        else -> null
     }
-    return listOfNotNull(roomPart, timePart).joinToString("・")
+    val roomPart = when {
+        slot.isOnline -> "オンライン"
+        !slot.room.isNullOrBlank() -> "教室 ${slot.room}"
+        else -> null
+    }
+    return when {
+        timePart != null && roomPart != null -> "$timePart　·　$roomPart"
+        else -> timePart ?: roomPart
+    }
 }
 
 /** 最後に確認した時刻（手動・自動を問わない中立的な表記）。 */
@@ -842,13 +919,6 @@ private fun lastCheckedLabel(display: MobileAttendanceEvidence.Display): String?
     val clock = "%02d:%02d".format(capturedAt.hour, capturedAt.minute)
     val age = display.ageSeconds?.let { MobileAttendanceEvidence.formatAge(it) + "前" }
     return if (age == null) "$clock 時点" else "$clock 時点（$age）"
-}
-
-/** 教室が無い・オンラインのコマを推測せず、そのまま区別して表示する。 */
-private fun ClassSlotState.roomSuffix(): String = when {
-    isOnline -> "（オンライン）"
-    !room.isNullOrBlank() -> "（$room）"
-    else -> ""
 }
 
 /**

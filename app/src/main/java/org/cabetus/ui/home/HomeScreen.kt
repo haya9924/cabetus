@@ -6,7 +6,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -466,14 +465,6 @@ private fun HourlyCell(h: org.cabetus.data.weather.HourlyForecast) {
         )
     }
 }
-
-/**
- * 今日の授業のヒーローカード。
- *
- * 実施中のコマ・次のコマ・出席状況・接続状況を 1 枚の primaryContainer 面にまとめ、
- * 主操作は塗り（CLASS）、アウトライン（LETUS）、テキスト（詳細）の 3 段階にする。
- */
-@OptIn(ExperimentalLayoutApi::class)
 
 /**
  * 残っている課題を 1 つのグループ面にまとめる。
