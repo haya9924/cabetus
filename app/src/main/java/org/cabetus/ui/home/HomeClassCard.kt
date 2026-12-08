@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
@@ -184,61 +185,6 @@ internal fun ClassCard(
                 onRefreshMobile = onRefreshMobile,
             )
 
-            if (letusLink != null && !letusLink.isCourseSpecific && !showDetails) {
-                Text(letusLink.detailText, style = MaterialTheme.typography.labelSmall, color = heroSecondary)
-            }
-            if (showDetails) {
-                // 今日のコマ一覧は展開時だけ出す（折りたたみ時はヒーローをコンパクトに保つ）。
-                if (timeline.slots.isNotEmpty()) {
-                    TodaySlotsRow(timeline.slots)
-                }
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    if (letusLink != null) {
-                        Text(
-                            letusLink.detailText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = heroSecondary,
-                        )
-                    }
-                    Text(
-                        "時限時刻はアプリ既定の時程（1限08:50〜10:20 ほか）。CLASSの時程と異なる場合があります。" +
-                            "CLASSはトップページを開き、出席登録は行いません。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = heroSecondary,
-                    )
-                    Text(
-                        MobileAttendanceEvidence.SCOPE_NOTE,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = heroSecondary,
-                    )
-                    Text(
-                        "ホーム表示中に自動確認。出席の入力・送信は行いません。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = heroSecondary,
-                    )
-                    Text(
-                        MobileAttendanceEvidence.PENDING_NOTE,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = heroSecondary,
-                    )
-                    // 対応付けのやり直しは詳細の中に置き、主操作の行を広げない。
-                    if (current != null && courseLink != null) {
-                        TextButton(
-                            onClick = onConfigureLetus,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                "LETUSリンク変更",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -321,6 +267,61 @@ internal fun ClassCard(
                         maxLines = 1,
                         softWrap = false,
                     )
+                }
+            }
+
+            if (letusLink != null && !letusLink.isCourseSpecific && !showDetails) {
+                Text(letusLink.detailText, style = MaterialTheme.typography.labelSmall, color = heroSecondary)
+            }
+            if (showDetails) {
+                // 今日のコマ一覧は展開時だけ出す（折りたたみ時はヒーローをコンパクトに保つ）。
+                if (timeline.slots.isNotEmpty()) {
+                    TodaySlotsRow(timeline.slots)
+                }
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (letusLink != null) {
+                        Text(
+                            letusLink.detailText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = heroSecondary,
+                        )
+                    }
+                    Text(
+                        "時限時刻はアプリ既定の時程（1限08:50〜10:20 ほか）。CLASSの時程と異なる場合があります。" +
+                            "CLASSはトップページを開き、出席登録は行いません。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = heroSecondary,
+                    )
+                    Text(
+                        MobileAttendanceEvidence.SCOPE_NOTE,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = heroSecondary,
+                    )
+                    Text(
+                        "ホーム表示中に自動確認。出席の入力・送信は行いません。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = heroSecondary,
+                    )
+                    Text(
+                        MobileAttendanceEvidence.PENDING_NOTE,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = heroSecondary,
+                    )
+                    // 対応付けのやり直しは詳細の中に置き、主操作の行を広げない。
+                    if (current != null && courseLink != null) {
+                        TextButton(
+                            onClick = onConfigureLetus,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                "LETUSリンク変更",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -521,10 +522,9 @@ private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
                 color = onHero.copy(alpha = 0.8f),
                 maxLines = 1,
                 softWrap = false,
-                modifier = Modifier.alignByBaseline(),
             )
             Column(
-                modifier = Modifier.weight(1f).alignByBaseline(),
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
@@ -877,16 +877,29 @@ private fun AttendanceStatusPill(attendance: MobileAttendanceEvidence.Display) {
         )
     }
     Surface(color = container, contentColor = content, shape = CircleShape) {
-        Text(
-            label,
+        Row(
             modifier = Modifier
                 .widthIn(max = 220.dp)
                 .padding(horizontal = 8.dp, vertical = 3.dp),
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (attendance.isConfirmed) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Text(
+                label,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -942,28 +955,49 @@ private fun HeroNetworkRow(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable { showDetails = !showDetails },
+                .clickable { showDetails = !showDetails }
+                .padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                Icons.Filled.Wifi,
-                contentDescription = null,
+            Surface(
                 modifier = Modifier.size(18.dp),
-                tint = if (unverified) MaterialTheme.colorScheme.error else heroSecondary,
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                shape = CircleShape,
+                color = onHero.copy(alpha = 0.09f),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Filled.Wifi,
+                        contentDescription = null,
+                        modifier = Modifier.size(11.dp),
+                        tint = if (unverified) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            onHero.copy(alpha = 0.8f)
+                        },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     "接続状況",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = heroSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = onHero.copy(alpha = 0.84f),
                     maxLines = 1,
+                    softWrap = false,
                 )
                 Text(
                     if (checking) "CLASSで接続を確認中…" else campusLabel ?: "CLASSの学内判定を取得",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = heroSecondary,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    color = onHero.copy(alpha = 0.84f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
