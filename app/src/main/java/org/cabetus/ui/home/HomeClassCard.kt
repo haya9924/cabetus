@@ -518,6 +518,7 @@ private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
             Text(
                 "次の授業",
                 fontSize = 11.sp,
+                lineHeight = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = onHero.copy(alpha = 0.8f),
                 maxLines = 1,
@@ -530,6 +531,7 @@ private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
                 Text(
                     "${next.period}限　${next.name}",
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = onHero,
                     maxLines = 1,
@@ -538,6 +540,7 @@ private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
                 Text(
                     bottomText,
                     fontSize = 11.sp,
+                    lineHeight = 14.sp,
                     color = onHero.copy(alpha = 0.78f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -658,6 +661,7 @@ private fun CurrentClassBlock(slot: ClassSlotState, onCollapse: (() -> Unit)? = 
                 Text(
                     "${slot.period}限",
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = heroSecondary,
                     maxLines = 1,
@@ -687,6 +691,7 @@ private fun CurrentClassBlock(slot: ClassSlotState, onCollapse: (() -> Unit)? = 
             Text(
                 meta,
                 fontSize = 12.sp,
+                lineHeight = 16.sp,
                 color = heroSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
