@@ -21,6 +21,11 @@ data class ClassSlotState(
     val phase: ClassPhase,
     /** 実施中のときだけ、終了時刻までの残り秒数。 */
     val remainingSeconds: Long?,
+    /**
+     * 担当教員名。科目マスタに無ければ時間割セルの値を使う。
+     * ホームの次コマ表示で教室と並べて出す追加情報で、未設定なら空文字。
+     */
+    val instructor: String = "",
 ) {
     val isCurrent: Boolean get() = phase == ClassPhase.ONGOING
 }
@@ -50,6 +55,7 @@ object ClassTimelineResolver {
         nameByCode: Map<String, String>,
         now: LocalDateTime,
         periodTimes: List<PeriodTime>? = null,
+        instructorByCode: Map<String, String> = emptyMap(),
     ): ClassTimeline {
         val nowTime = now.toLocalTime()
         val dow = now.toLocalDate().dayOfWeek.value // 1=Mon..7=Sun
@@ -69,6 +75,9 @@ object ClassTimelineResolver {
                     start = pt?.start,
                     end = pt?.end,
                     phase = phase,
+                    instructor = instructorByCode[c.courseCode]?.takeIf { it.isNotBlank() && it != c.courseCode }
+                        ?: c.instructor.takeIf { it.isNotBlank() }
+                        ?: "",
                     remainingSeconds = if (phase == ClassPhase.ONGOING && pt != null) {
                         remainingSeconds(pt.end, nowTime)
                     } else {

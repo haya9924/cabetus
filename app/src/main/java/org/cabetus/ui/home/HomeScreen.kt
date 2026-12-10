@@ -1,13 +1,27 @@
 package org.cabetus.ui.home
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -16,8 +30,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
@@ -47,7 +63,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -405,6 +428,9 @@ private fun ClassCard(
     onConfigureLetus: () -> Unit,
 ) {
     var showDetails by rememberSaveable { mutableStateOf(false) }
+    // 出席状況は既定で畳む。次コマのブロック自体をタップすると展開し、
+    // 画面回転・プロセス再生成でも状態が保たれるように rememberSaveable を使う。
+    var showAttendancePanel by rememberSaveable { mutableStateOf(false) }
     // CLASS ボタンは自動確認中も無効化しない。openForegroundBrowser は背景の確認を安全に
     // 中断し、Ticket 1 以降は取得済みの有効なスナップショットを失敗で破棄しないため。
     // 対応付けのピッカーはブラウザを開かないので、自動読み取り中も使える。
@@ -434,16 +460,59 @@ private fun ClassCard(
                 )
             }
             if (next != null) {
-                NextClassBlock(next, timeline.now)
+                NextClassBlock(
+                    next = next,
+                    now = timeline.now,
+                    attendanceExpanded = showAttendancePanel,
+                    mobileRunning = mobile.running,
+                    onToggleAttendance = { showAttendancePanel = !showAttendancePanel },
+                )
+            } else {
+                // 次のコマが無い日（最後のコマ・授業終了後）でも出席状況を見られなくならないよう、
+                // 開閉の導線だけは常に同じ位置（次コマのブロックの位置）に出す。
+                AttendancePanelToggleRow(
+                    expanded = showAttendancePanel,
+                    mobileRunning = mobile.running,
+                    onToggle = { showAttendancePanel = !showAttendancePanel },
+                )
             }
             // 出席状況は実施中のコマの有無によらず、CLASS の画面に写した授業ブロックだけで示す。
-            AttendancePanelSection(
-                courses = attendancePanel,
-                mobile = mobile,
-                scheduleRunning = scheduleRunning,
-                canRefreshMobile = canRefreshMobile,
-                onRefreshMobile = onRefreshMobile,
-            )
+            // 畳んだ状態を既定にし、開いたときだけ高さを展開する（カード側で高さを固定しない）。
+            // scaleIn/scaleOut は 0.94f → 1.0f と 1.0f を超えないので、拡大時にカードの外へはみ出して
+            // 切れることがない。静止時は expandVertically が外れ、パネルは自然な高さで計測される。
+            AnimatedVisibility(
+                visible = showAttendancePanel,
+                enter = expandVertically(tween(240, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
+                    fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                    scaleIn(
+                        initialScale = 0.94f,
+                        transformOrigin = TransformOrigin(0.5f, 0f),
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                    ),
+                exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
+                    fadeOut(tween(150, easing = FastOutSlowInEasing)) +
+                    scaleOut(
+                        targetScale = 0.94f,
+                        transformOrigin = TransformOrigin(0.5f, 0f),
+                        animationSpec = tween(180, easing = FastOutSlowInEasing),
+                    ),
+            ) {
+                Surface(
+                    Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        AttendancePanelSection(
+                            courses = attendancePanel,
+                            mobile = mobile,
+                            scheduleRunning = scheduleRunning,
+                            canRefreshMobile = canRefreshMobile,
+                            onRefreshMobile = onRefreshMobile,
+                        )
+                    }
+                }
+            }
             if (timeline.slots.isNotEmpty()) {
                 TodaySlotsRow(timeline.slots)
             }
@@ -677,29 +746,202 @@ private fun AttendanceRiskCard(risks: List<AttendanceRiskRow>) {
     }
 }
 
+/**
+ * 「次のコマ」ブロック。
+ *
+ * 以前は時限・科目・教室を 1 行に連結し、時刻と「開始まで」を 2 行目に詰めていたため、
+ * 長い日本語の科目名で何が表示されているのか読み取れなかった。1 項目 1 行に分け、
+ * 値が無い行はフォーマッタが null を返すので行ごと出さない。
+ * ブロック全体をタップすると出席状況パネルが開閉する（科目名の長短に左右されないタップ領域）。
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NextClassBlock(next: ClassSlotState, now: LocalDateTime?) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text("次 ${next.period}限 ${next.name}${next.roomSuffix()}", fontWeight = FontWeight.Bold)
-        val start = next.start
-        if (start != null) {
+private fun NextClassBlock(
+    next: ClassSlotState,
+    now: LocalDateTime?,
+    attendanceExpanded: Boolean,
+    mobileRunning: Boolean,
+    onToggleAttendance: () -> Unit,
+) {
+    val toggleLabel = if (attendanceExpanded) "出席状況を折りたたむ" else "出席状況を展開する"
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClickLabel = toggleLabel, onClick = onToggleAttendance)
+            .semantics {
+                stateDescription = if (attendanceExpanded) "出席状況を展開中" else "出席状況を折りたたみ中"
+            },
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Surface(color = MaterialTheme.colorScheme.primary, shape = CircleShape) {
+                    Text(
+                        NextClassDisplayFormatter.periodBadgeLabel(next.period),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                // タップで開閉できることを示す小さな手がかり。確認中は自動確認の進行を伝える。
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        when {
+                            attendanceExpanded -> "閉じる"
+                            mobileRunning -> "確認中…"
+                            else -> "出席状況"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (attendanceExpanded) FontWeight.Normal else FontWeight.Medium,
+                        color = if (attendanceExpanded) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    AttendanceChevron(
+                        expanded = attendanceExpanded,
+                        tint = if (attendanceExpanded) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
+                }
+            }
             Text(
-                buildString {
-                    append("%02d:%02d〜".format(start.hour, start.minute))
-                    if (now != null) {
-                        append("  開始まで ")
-                        append(
-                            ClassTimelineResolver.formatDuration(
-                                ClassTimelineResolver.secondsUntil(start, now.toLocalTime()),
-                            ),
+                next.name,
+                Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            // 教室と担当教員は 1 行にまとめ、どちらも分からなければ行自体を出さない。
+            NextClassDisplayFormatter.roomAndInstructorLabel(next.room, next.isOnline, next.instructor)?.let { meta ->
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val time = NextClassDisplayFormatter.timeWindowLabel(next.start, next.end)
+            val countdown = NextClassDisplayFormatter.countdownLabel(next.start, now)
+            if (time != null || countdown != null) {
+                // 424dp 幅では 2 つが 1 行に収まるが、文字サイズを大きくしたときに
+                // 数字が切れずに折り返せるよう Row + weight ではなく FlowRow を使う。
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    time?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
+                    countdown?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 次のコマが無いときの出席状況の開閉導線。
+ *
+ * パネルを畳む既定にしたことで、最後のコマや授業終了後に出席状況へ届かなくなるのを防ぐ。
+ */
+@Composable
+private fun AttendancePanelToggleRow(
+    expanded: Boolean,
+    mobileRunning: Boolean,
+    onToggle: () -> Unit,
+) {
+    val toggleLabel = if (expanded) "出席状況を閉じる" else "出席状況を見る"
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClickLabel = toggleLabel, onClick = onToggle)
+            .semantics { stateDescription = if (expanded) "展開中" else "折りたたみ中" },
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                toggleLabel,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (mobileRunning && !expanded) {
+                Text(
+                    "確認中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            AttendanceChevron(
+                expanded = expanded,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
+}
+
+/** 出席状況パネルの開閉を示す山形アイコン。開いたときだけ 180 度回す。 */
+@Composable
+private fun AttendanceChevron(expanded: Boolean, tint: Color) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "attendanceChevron",
+    )
+    Icon(
+        Icons.Filled.ExpandMore,
+        contentDescription = null,
+        modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotation },
+        tint = tint,
+    )
 }
 
 /** One compact strip: keep the current slot pinned; only the other slots scroll. */
@@ -1012,13 +1254,6 @@ private fun lastCheckedLabel(display: MobileAttendanceEvidence.Display): String?
     val clock = "%02d:%02d".format(capturedAt.hour, capturedAt.minute)
     val age = display.ageSeconds?.let { MobileAttendanceEvidence.formatAge(it) + "前" }
     return if (age == null) "$clock 時点" else "$clock 時点（$age）"
-}
-
-/** 教室が無い・オンラインのコマを推測せず、そのまま区別して表示する。 */
-private fun ClassSlotState.roomSuffix(): String = when {
-    isOnline -> "（オンライン）"
-    !room.isNullOrBlank() -> "（$room）"
-    else -> ""
 }
 
 /**

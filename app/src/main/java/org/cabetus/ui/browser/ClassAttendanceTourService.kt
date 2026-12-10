@@ -464,9 +464,10 @@ class ClassAttendanceTourService : Service() {
             val login = evaluate("(function(){return !!document.querySelector('form#loginForm') && !!document.querySelector('a[href*=ShibbolethAuthServlet]');})()")
             if (login == "true") { awaitingAuth = true; continue }
             awaitingAuth = false
-            if (sawSsoThisRun && !authUpdateNotified) {
+            if (sawSsoThisRun && !authUpdateNotified && controller.hasAuthRequired()) {
+                // 通常の SSO 往復ではブラウザセッションを進めない（進めると自動確認の間隔が
+                // 毎回リセットされ、ブラウザ枠を占有し続ける）。「要再ログイン」の抑止中だけ解除する。
                 // SSO を経由して CLASS に到達した = 新しいログインが成立した可能性が高い。
-                // 「要再ログイン」の抑止を解除し、次の自動確認を許可する。
                 authUpdateNotified = true
                 runCatching { controller.notifyAuthUpdated() }
             }

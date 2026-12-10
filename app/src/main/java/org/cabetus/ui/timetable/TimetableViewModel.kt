@@ -124,15 +124,21 @@ class TimetableViewModel @Inject constructor(
             }
     }
 
-    fun refreshScheduleNotices(): Boolean = backgroundTour.tryStartScheduleNotices(manual = true)
+    // 手動経路は背景のモバイル出席確認を追い出して実行する。
+    // 頻繁な出欠ポーリングに変更通知の手動更新が弾かれないようにするため。
+    suspend fun refreshScheduleNotices(): Boolean = backgroundTour.startScheduleNoticesManual()
 
     suspend fun openForegroundBrowser(launch: () -> Boolean): Boolean = backgroundTour.openForeground(launch)
 
-    fun retryTimetableImport(): Boolean = backgroundTour.tryStartInitialTimetable()
+    // 手動経路は背景の自動読取を追い出して実行する。
+    // 出欠巡回のポーリング中でも時間割の初回取り込みが待たされないようにするため。
+    suspend fun retryTimetableImport(): Boolean = backgroundTour.startInitialTimetableManual()
 
     suspend fun startAttendanceSync() {
         require(settingsRepository.current().academicYear in 2000..2100)
-        backgroundTour.start()
+        // 手動経路は背景の自動読取を追い出して実行する。
+        // 頻繁な出欠ポーリング中でも利用者の明示的な更新を待たせないため。
+        backgroundTour.startAttendanceSyncManual()
     }
     fun cancelAttendanceSync() = backgroundTour.cancel()
 

@@ -165,7 +165,10 @@ fun TimetableScreen(
                     onClick = {
                         syncError = null
                         if (refreshTimetable) {
-                            if (!viewModel.retryTimetableImport()) syncError = "CLASSの確認が終わってから再試行してください"
+                            // 手動経路は背景の自動読取を追い出すので、ここで失敗するのは枠を本当に取れないときだけ。
+                            scope.launch {
+                                if (!viewModel.retryTimetableImport()) syncError = "CLASSの確認が終わってから再試行してください"
+                            }
                         } else if (syncing) viewModel.cancelAttendanceSync() else scope.launch {
                             try { viewModel.startAttendanceSync() }
                             catch (_: IllegalArgumentException) { syncError = "設定で年度を保存してください" }
@@ -305,8 +308,11 @@ fun TimetableScreen(
                             notices = notices.byCourse[code].orEmpty(),
                             unmatched = notices.unmatched,
                             onRefresh = {
-                                if (!viewModel.refreshScheduleNotices()) {
-                                    Toast.makeText(context, "すぐに更新できません。少し待って再試行してください。", Toast.LENGTH_SHORT).show()
+                                // 手動経路は背景の自動読取を追い出すため、失敗は枠を取れないときだけ。
+                                scope.launch {
+                                    if (!viewModel.refreshScheduleNotices()) {
+                                        Toast.makeText(context, "すぐに更新できません。少し待って再試行してください。", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             },
                             onOpenClass = { openBrowser(BrowserUrlPolicy.CLASS_URL) },

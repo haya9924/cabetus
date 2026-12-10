@@ -179,6 +179,87 @@ class ClassTimelineResolverTest {
         assertEquals(java.time.LocalTime.of(21, 20), p7.end)
     }
 
+    // --- 担当教員名（教室と並べてホームに出す追加情報） ---
+
+    private fun cellWithInstructor(
+        period: Int,
+        code: String,
+        instructor: String,
+        day: Int = monday,
+    ) = TimetableCellEntity(
+        id = 0,
+        dayOfWeek = day,
+        period = period,
+        courseCode = code,
+        courseName = "科目$period",
+        instructor = instructor,
+        room = "E$period",
+        isOnline = false,
+        isMultiSession = false,
+    )
+
+    @Test
+    fun `科目マスタの教員名がセルの値より優先される`() {
+        val timeline = ClassTimelineResolver.resolve(
+            listOf(cellWithInstructor(1, "A", "セル教員")),
+            emptyMap(),
+            LocalDateTime.of(2026, 7, 6, 9, 0),
+            instructorByCode = mapOf("A" to "山田 太郎"),
+        )
+        val slot = timeline.slots.first { it.period == 1 }
+        assertEquals("山田 太郎", slot.instructor)
+    }
+
+    @Test
+    fun `科目マスタの教員名が空または空白ならセルの教員名を使う`() {
+        val cells = listOf(
+            cellWithInstructor(1, "A", "セル教員A"),
+            cellWithInstructor(2, "B", "セル教員B"),
+        )
+        val timeline = ClassTimelineResolver.resolve(
+            cells,
+            emptyMap(),
+            LocalDateTime.of(2026, 7, 6, 9, 0),
+            instructorByCode = mapOf("A" to "", "B" to "   "),
+        )
+        assertEquals("セル教員A", timeline.slots.first { it.period == 1 }.instructor)
+        assertEquals("セル教員B", timeline.slots.first { it.period == 2 }.instructor)
+    }
+
+    @Test
+    fun `両方空なら空文字`() {
+        val cells = listOf(
+            cellWithInstructor(1, "A", ""),
+            cellWithInstructor(2, "B", "   "),
+        )
+        val timeline = ClassTimelineResolver.resolve(
+            cells,
+            emptyMap(),
+            LocalDateTime.of(2026, 7, 6, 9, 0),
+            instructorByCode = mapOf("A" to "", "B" to "  "),
+        )
+        assertEquals("", timeline.slots.first { it.period == 1 }.instructor)
+        assertEquals("", timeline.slots.first { it.period == 2 }.instructor)
+    }
+
+    @Test
+    fun `instructorByCode を省略するとセルの教員名だけが使われる`() {
+        val timeline = ClassTimelineResolver.resolve(
+            listOf(cellWithInstructor(1, "A", "セル教員")),
+            mapOf("A" to "正式名"),
+            LocalDateTime.of(2026, 7, 6, 9, 0),
+        )
+        val slot = timeline.slots.first { it.period == 1 }
+        assertEquals("セル教員", slot.instructor)
+        // 教員名以外の項目は従来どおり。
+        assertEquals(1, slot.period)
+        assertEquals("A", slot.courseCode)
+        assertEquals("正式名", slot.name)
+        assertEquals("E1", slot.room)
+        assertFalse(slot.isOnline)
+        assertEquals(ClassPhase.ONGOING, slot.phase)
+    }
+
     @Test
     fun formatRemaining_and_formatDuration() {
         assertEquals("残り1時間01分01秒", ClassTimelineResolver.formatRemaining(3661))

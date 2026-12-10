@@ -45,6 +45,8 @@ import org.cabetus.domain.ClassTimelineResolver
 import org.cabetus.domain.attendanceRiskRows
 import org.cabetus.domain.LetusClassLinkResolver
 import org.cabetus.domain.MobileAttendanceEvidence
+import org.cabetus.domain.MobileAttendancePollingPolicy
+import org.cabetus.domain.MobileAttendanceRefreshGate
 import org.cabetus.notification.NotificationHelper
 import org.cabetus.ui.browser.ClassAttendanceBackgroundController
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -131,6 +133,7 @@ class HomeViewModel @Inject constructor(
             cells = cells,
             nameByCode = courses.associate { it.code to it.name },
             now = now,
+            instructorByCode = courses.associate { it.code to it.instructor },
         )
     }.stateIn(
         viewModelScope,
@@ -175,14 +178,25 @@ class HomeViewModel @Inject constructor(
         homeVisible.value = visible
     }
 
-    /** 手動「再確認」の要求回数。値を変えて combine を再評価させ、ゲートを強制的に due にする。 */
+    /** 手動「再確認」の要求回数。値を変えて自動確認の判定を再評価させる。 */
     private val manualRefreshNonce = MutableStateFlow(0)
     private var handledManualNonce = 0
 
     /** 要再ログインを検出したときのブラウザセッション（ログインで進むまで自動確認を抑止）。 */
     private var authLatchSession: Long? = null
 
-    /** 出席状況の手動再確認。認証切れの抑止を解除し、ブラウザ枠が空き次第すぐ実行する。 */
+    /**
+     * 要再ログインを解消した（ブラウザセッションが進んだ）と判断した読み取りの完了時刻。
+     * セッションが進んだ瞬間にラッチを外しただけでは、同じ読み取り結果が
+     * 「要再ログイン」のままなので再ラッチして自動確認が再開しなくなってしまう。
+     * 解消判断をした完了時刻と同じ間は再ラッチせず、次回 due で新しい読み取りを始める。
+     */
+    private var authLatchReleasedAt: Long? = null
+
+    /**
+     * 出席状況の手動再確認。認証切れの抑止を解除し、次に判定された時点で
+     * 背景の自動読取を追い出してすぐ実行する（ブラウザ枠が空くのを待たせない）。
+     */
     fun refreshMobileAttendance() {
         authLatchSession = null
         manualRefreshNonce.update { it + 1 }
@@ -366,8 +380,25 @@ class HomeViewModel @Inject constructor(
             // 直前に起動に失敗したキーとその時刻。ゲートを消費せずに再試行を間引くためのローカル記録。
             var lastFailedKey: String? = null
             var lastFailedAt = 0L
-            // 直前の自動更新キーと試行時刻（キーが変わればスロットルしない）。
-            val refreshGate = org.cabetus.domain.MobileAttendanceRefreshGate(AUTO_REFRESH_THROTTLE_MS)
+            // 直前に起動したキー。次回の間隔を「完了時刻」から数えるために覚えておく。
+            var activeRunKey: String? = null
+            // 同じキーでは間隔を空ける。実際に起動・完了した時点で記録する。
+            val refreshGate = MobileAttendanceRefreshGate()
+
+            // 読み取りは WebView 巡回で数十秒かかる。開始時刻ではなく完了時刻を次回の起点に
+            // しないと、60秒かかった読み取りの直後にまた起動してブラウザ枠を占有し続ける。
+            launch {
+                var wasRunning = mobileStatus.value.running
+                mobileStatus.collect { status ->
+                    if (wasRunning && !status.running) {
+                        activeRunKey?.let { key ->
+                            refreshGate.markCompleted(key, SystemClock.elapsedRealtime())
+                            activeRunKey = null
+                        }
+                    }
+                    wasRunning = status.running
+                }
+            }
 
             homeVisible
                 .flatMapLatest { visible ->
@@ -388,22 +419,28 @@ class HomeViewModel @Inject constructor(
                 }
                 .collect { (classTimeline, network, hasTimetable, manualNonce) ->
                     if (!homeVisible.value) return@collect
-                    // 時間割が未登録の間は通知・モバイル出席の自動読取を開始しない。
-                    if (!hasTimetable) return@collect
-                    // 時刻未確定（timeline の初期値 now = null）の間は何も開始しない。
-                    // ここで待たないと、ダミー初期値がブラウザ枠を先取りして時間割の読込を妨げる。
-                    if (classTimeline.now == null) return@collect
                     if (!network.isKnown || !network.isConnected) return@collect
 
                     val session = backgroundController.browserSession.value
                     val mobile = mobileStatus.value
                     val manualPending = manualNonce != handledManualNonce
+                    // 手動の「再確認」は時間割が未登録・時刻が未確定でも受け付ける（自動だけを抑止する）。
+                    // ここで落とすと、読み取り専用の再確認ボタンが見えているのに無反応になる。
+                    if (!hasTimetable && !manualPending) return@collect
                     // 認証切れの抑止はブラウザセッションが進む（ログイン成立）まで保持する。
-                    // セッションが進んでいれば抑止を解く。
-                    if (authLatchSession != null && authLatchSession != session) authLatchSession = null
-                    // 手動再確認は抑止を解いて、ブラウザ枠が空き次第すぐ実行する。
+                    // セッションが進んだら抑止を解き、待たずに次の自動確認を許可する。
+                    // ただし同じ読み取り結果（completedAt が同じ）の間は再ラッチしない。
+                    if (authLatchSession != null && authLatchSession != session) {
+                        authLatchSession = null
+                        authLatchReleasedAt = mobile.completedAt
+                        refreshGate.reset()
+                        lastFailedKey = null
+                    }
+                    // 手動再確認は抑止を解いてすぐ実行できるようにする。
                     if (manualPending) authLatchSession = null
-                    if (!manualPending && mobile.authRequired && authLatchSession == null) {
+                    if (!manualPending && mobile.authRequired && authLatchSession == null &&
+                        mobile.completedAt != authLatchReleasedAt
+                    ) {
                         authLatchSession = session
                     }
                     val authLatched = mobile.authRequired &&
@@ -411,25 +448,79 @@ class HomeViewModel @Inject constructor(
 
                     // 実施中、または開始15分前から出席受付が開くコマを対象にする。
                     val slot = autoCheckTargetSlot(classTimeline)
+                    // 時刻未確定（timeline の初期値 now = null）の間は自動では開始しない。
+                    // ここで待たないと、ダミー初期値がブラウザ枠を先取りして時間割の読込を妨げる。
+                    // 手動の再確認だけは時刻が分からなくても実行できるようにする。
+                    val nowDateTime = classTimeline.now
+                    if (!manualPending && nowDateTime == null) return@collect
+                    // 対象コマの今わかっている状態で次の確認間隔を変える
+                    // （受付開始前後は短く、出席完了後は長く）。
+                    val status = if (slot == null || nowDateTime == null) {
+                        MobileAttendanceEvidence.Status.NONE
+                    } else {
+                        MobileAttendanceEvidence.evaluate(
+                            snapshot = mobileAttendanceRepository.snapshot.value,
+                            now = nowDateTime,
+                            dayOfWeek = classTimeline.date.dayOfWeek.value,
+                            period = slot.period,
+                            courseCode = slot.courseCode,
+                            currentTransport = network.transport,
+                            currentNetworkKnown = true,
+                            loginState = if (mobile.authRequired) {
+                                MobileAttendanceEvidence.LoginState.LOGGED_OUT
+                            } else {
+                                MobileAttendanceEvidence.LoginState.UNKNOWN
+                            },
+                        ).status
+                    }
+                    // ブラウザセッション・手動要求回数はキーに含めない。含めると、ブラウザの開閉や
+                    // SSO の往復のたびに間隔がリセットされ、読み取りが連続起動してブラウザ枠を
+                    // 占有し続ける（時間割の更新・取り込みができない原因）。
+                    val key = MobileAttendancePollingPolicy.autoRefreshKey(
+                        date = classTimeline.date,
+                        slot = slot,
+                        transport = network.transport,
+                    )
+                    val baseInterval = slot?.let { s ->
+                        // 時刻未確定のときは対象コマの状態が分からないので既定間隔でよい。
+                        nowDateTime?.let { MobileAttendancePollingPolicy.intervalMs(s, it, status) }
+                    } ?: AUTO_REFRESH_THROTTLE_MS
+                    // 失敗が続くときは少し長めに空ける（CLASS 側の一時エラーで連打しない）。
+                    val interval = if (mobile.failed && !mobile.authRequired) {
+                        maxOf(baseInterval, MobileAttendancePollingPolicy.FAILURE_BACKOFF_MS)
+                    } else {
+                        baseInterval
+                    }
                     val nowElapsed = SystemClock.elapsedRealtime()
-                    // nonce を含めることで、手動再確認のときはスロットルを無視して due にする。
-                    val key = "${classTimeline.date}:${slot?.period ?: 0}:" +
-                        "${slot?.courseCode ?: "-"}:${network.transport.name}:$session:$manualNonce"
                     val due = (slot != null || manualPending) && !authLatched &&
-                        (manualPending || refreshGate.isDue(key, nowElapsed))
+                        (manualPending || refreshGate.isDue(key, nowElapsed, interval))
 
                     if (due) {
+                        if (manualPending) {
+                            // 手動の再確認は背景の自動読取（変更通知など）を追い出して即実行する。
+                            // ここで待たせると利用者の操作が「実行できない」ように見える。
+                            if (backgroundController.startMobileAttendanceManual()) {
+                                handledManualNonce = manualNonce
+                                activeRunKey = key
+                                // 認証ラッチは「要再ログイン」を確認している間だけ保持する。
+                                // beginMobileAttendance が authRequired を下ろすため、
+                                // ここでの無条件なラッチは不要（下ろし忘れるとセッション前進で誤ってリセットする）。
+                                refreshGate.markStarted(key, SystemClock.elapsedRealtime())
+                            }
+                            return@collect
+                        }
                         // ブラウザ枠が空くのを待つ（次の1秒 emission で再評価される）。
                         if (backgroundController.isBrowserBusy) return@collect
                         // 起動に失敗した直後は、同じキーで毎秒繰り返さない（ゲートは消費しない）。
                         val recentlyFailed = lastFailedKey == key &&
-                            nowElapsed - lastFailedAt < AUTO_REFRESH_THROTTLE_MS
+                            nowElapsed - lastFailedAt < MobileAttendancePollingPolicy.FAILURE_BACKOFF_MS
                         if (recentlyFailed) return@collect
                         if (backgroundController.tryStartMobileAttendance()) {
                             // 実際に起動できたときだけゲートを消費する。
                             refreshGate.markStarted(key, nowElapsed)
-                            handledManualNonce = manualNonce
-                            authLatchSession = session
+                            activeRunKey = key
+                            // ラッチは「要再ログイン」を確認している間だけ保持する。
+                            if (mobile.authRequired) authLatchSession = session
                         } else {
                             lastFailedKey = key
                             lastFailedAt = nowElapsed
@@ -438,7 +529,8 @@ class HomeViewModel @Inject constructor(
                         return@collect
                     }
                     // モバイル出席確認が対象・due でないときだけ変更通知を読む。
-                    tryRefreshScheduleNotices()
+                    // 時間割が無い間は変更通知で枠を先取りしない（初回取り込みを優先）。
+                    if (hasTimetable) tryRefreshScheduleNotices()
                 }
         }
     }
@@ -501,8 +593,11 @@ class HomeViewModel @Inject constructor(
     }
 
     internal companion object {
-        /** 同じコマ・同じネットワーク種別での自動更新の最短間隔（ミリ秒）。 */
-        const val AUTO_REFRESH_THROTTLE_MS = 60_000L
+        /**
+         * 対象コマが決まらないときの自動確認の間隔（3分）。
+         * コマが決まっている間は [MobileAttendancePollingPolicy] が状態に応じた間隔を返す。
+         */
+        const val AUTO_REFRESH_THROTTLE_MS = 180_000L
 
         /** 授業開始の何秒前から出席確認を自動で試すか（CLASS は約10分前から受付）。 */
         const val PRE_CLASS_WINDOW_SECONDS = 15 * 60L
